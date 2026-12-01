@@ -42,14 +42,95 @@ INT_FILL_VALUE = -9
 # How a missing float value is written to the .txt files. Only needed because NaN has no textual
 # representation of its own; a numeric `FLOAT_FILL_VALUE` would be written as itself instead.
 TXT_FLOAT_FILL_VALUE = '-999999'
+# How a missing string is written to the .txt files, the fill value of 'qc_flag'.
+TXT_STRING_FILL_VALUE = '-'
 
 # Separates an attribute's name from its value in the header of the .txt files, as in NOAA's
 # ObsPack products ('# site_code : HPB', '# value:units : mol mol-1').
 TXT_HEADER_SEPARATOR = ' : '
 
+
+@dataclass(frozen=True)
+class OptionalVariable:
+    """A variable written only for the tracers that map a source column to it (`Tracer.columns`)."""
+
+    # netCDF type: 'f4' and 'i4' for numbers, 'S1' for a string of `string_length` characters.
+    dtype: str
+    long_name: str
+    comment: str
+    # 'measurement': in the units of the tracer, converted like 'value'; written after
+    # 'icos_datalevel'. 'identifier': an ID or a count, written as is after 'qc_flag'.
+    kind: str
+    provider_comment: str = ''
+    string_length: int | None = None
+    # For measurements: whether negative values are genuine and must not be clipped even for
+    # tracers that clip negative values (see `Tracer.clip_negatives`).
+    may_be_negative: bool = False
+
+
+ICOS_UNCERTAINTY_COMMENT = (
+    'Analytical uncertainty parameters LTR, CMR and STTB are described in [Yver Kwok et al, 2015]'
+    ' https://doi.org/10.5194/amt-8-3867-2015')
+
+# Every optional variable, in the order they are written. ICOS quantities with no matching
+# ObsPack variable are named 'icos_' followed by the name of their source column.
+# TODO: confirm the wording of the variables added for radon and radiocarbon with the producers.
+OPTIONAL_VARIABLES: dict[str, OptionalVariable] = {
+    'quality_id': OptionalVariable(
+        'i4', 'quality_id',
+        'Unique ID linking to the QC provenance - Data processing at ICOS ATC is described in'
+        ' [Hazan et al., 2016], doi:10.5194/amt-9-4719-2016.', 'identifier'),
+    'instrument': OptionalVariable(
+        'i4', 'instrument_ID_to_detect_atmospheric_parameter',
+        'Instrument ID used to detect atmospheric parameter. See provider_comment if available.',
+        'identifier', provider_comment='This variable is the ICOS provided Instrument ID'),
+    'icos_BackgroundId': OptionalVariable(
+        'i4', 'icos_background_id', 'ICOS background ID of the measurement.', 'identifier'),
+    'event_number': OptionalVariable(
+        'S1', 'Unique_Air_Sample_Event_Number',
+        'Many laboratories identify each discrete air sample collected at some time and location'
+        ' using a unique sample event number. The event number (reported as a string) can be used'
+        ' to relate measurements of different trace gases and isotopes from the same sample.'
+        ' See provider_comment if available.',
+        'identifier', provider_comment='This variable is the ICOS flask sampling ID.',
+        string_length=200),
+    'air_sample_container_id': OptionalVariable(
+        'S1', 'Air_Sample_Container_ID',
+        'ID of air sample container. See provider_comment if available.', 'identifier',
+        provider_comment='This variable is the ICOS flask ID.', string_length=100),
+    'icos_SamplerId': OptionalVariable(
+        'i4', 'icos_sampler_id', 'ICOS ID of the sampler that collected the air sample.',
+        'identifier'),
+    'icos_LTR': OptionalVariable(
+        'f4', 'icos_long_term_repeatability', ICOS_UNCERTAINTY_COMMENT, 'measurement'),
+    'icos_SMR': OptionalVariable(
+        'f4', 'icos_continuous_measurement_repeatability', ICOS_UNCERTAINTY_COMMENT,
+        'measurement'),
+    # A bias, legitimately negative.
+    'icos_STTB': OptionalVariable(
+        'f4', 'icos_short_term_target_bias', ICOS_UNCERTAINTY_COMMENT, 'measurement',
+        may_be_negative=True),
+    'icos_AnalyticalStdev': OptionalVariable(
+        'f4', 'icos_analytical_standard_deviation',
+        'Standard deviation of the individual analyses of the sample, given when there are at'
+        ' least three of them.', 'measurement'),
+    'icos_EstRep': OptionalVariable(
+        'f4', 'icos_estimated_reproducibility',
+        'Long term reproducibility of the measurements, estimated from quality control'
+        ' measurements.', 'measurement'),
+    'icos_ScalLink': OptionalVariable(
+        'f4', 'icos_scale_link_uncertainty',
+        'Uncertainty of the propagation of the measurement scale, estimated from independent'
+        ' measurements of a reference material.', 'measurement'),
+    'icos_CombUnc': OptionalVariable(
+        'f4', 'icos_combined_uncertainty',
+        'Combined uncertainty of value_std_dev, icos_EstRep and icos_ScalLink.', 'measurement'),
+}
+
 # Variables holding a measurement in the units of the tracer, converted from the source units
 # before being written.
-MEASUREMENT_VARIABLES = ['value', 'value_std_dev', 'icos_LTR', 'icos_SMR', 'icos_STTB']
+MEASUREMENT_VARIABLES = ['value', 'value_std_dev'] + [
+    name for name, variable in OPTIONAL_VARIABLES.items() if variable.kind == 'measurement']
 
 # Hard-coded country codes for stations that are missing one in the ICOS metadata
 COUNTRY_CODE = {'INE': 'CY', 'VTI': 'IE'}
@@ -249,18 +330,7 @@ class DataWriter:
             ' quality control, other flags denote incorrect data. Data processing at ICOS ATC is described'
             ' in [Hazan et al., 2016], doi:10.5194/amt-9-4719-2016.')
 
-        self.netcdf_dataset.createVariable('quality_id', 'i4', ('time',), fill_value=INT_FILL_VALUE, zlib=True)
-        self.netcdf_dataset['quality_id'].long_name = 'quality_id'
-        self.netcdf_dataset['quality_id'].comment = (
-            'Unique ID linking to the QC provenance - Data processing at ICOS ATC is described in'
-            ' [Hazan et al., 2016], doi:10.5194/amt-9-4719-2016.')
-
-        self.netcdf_dataset.createVariable('instrument', 'i4', ('time',), fill_value=INT_FILL_VALUE, zlib=True)
-        self.netcdf_dataset['instrument'].long_name = 'instrument_ID_to_detect_atmospheric_parameter'
-        self.netcdf_dataset['instrument'].comment = \
-            'Instrument ID used to detect atmospheric parameter. See provider_comment if available.'
-        self.netcdf_dataset['instrument'].provider_comment = \
-            'This variable is the ICOS provided Instrument ID'
+        self._create_optional_variables('identifier')
 
         self.netcdf_dataset.createVariable('icos_datalevel', 'i1', ('time',), fill_value=127, zlib=True)
         self.netcdf_dataset['icos_datalevel'].long_name = 'icos_data_release_level'
@@ -271,26 +341,7 @@ class DataWriter:
             ' and PI); Level 2 means final quality data (Manual and automatic QC by PI and ATC - Data'
             ' processing at ICOS ATC is described in [Hazan et al., 2016], doi:10.5194/amt-9-4719-2016.')
 
-        self.netcdf_dataset.createVariable('icos_LTR', 'f4', ('time',), fill_value=FLOAT_FILL_VALUE, zlib=True)
-        self.netcdf_dataset['icos_LTR'].long_name = 'icos_long_term_repeatability'
-        self.netcdf_dataset['icos_LTR'].units = tracer.value_units
-        self.netcdf_dataset['icos_LTR'].comment = (
-            'Analytical uncertainty parameters LTR, CMR and STTB are described in [Yver Kwok et al, 2015]'
-            ' https://doi.org/10.5194/amt-8-3867-2015')
-
-        self.netcdf_dataset.createVariable('icos_SMR', 'f4', ('time',), fill_value=FLOAT_FILL_VALUE, zlib=True)
-        self.netcdf_dataset['icos_SMR'].long_name = 'icos_continuous_measurement_repeatability'
-        self.netcdf_dataset['icos_SMR'].units = tracer.value_units
-        self.netcdf_dataset['icos_SMR'].comment = (
-            'Analytical uncertainty parameters LTR, CMR and STTB are described in [Yver Kwok et al, 2015]'
-            ' https://doi.org/10.5194/amt-8-3867-2015')
-
-        self.netcdf_dataset.createVariable('icos_STTB', 'f4', ('time',), fill_value=FLOAT_FILL_VALUE, zlib=True)
-        self.netcdf_dataset['icos_STTB'].long_name = 'icos_short_term_target_bias'
-        self.netcdf_dataset['icos_STTB'].units = tracer.value_units
-        self.netcdf_dataset['icos_STTB'].comment = (
-            'Analytical uncertainty parameters LTR, CMR and STTB are described in [Yver Kwok et al, 2015]'
-            ' https://doi.org/10.5194/amt-8-3867-2015')
+        self._create_optional_variables('measurement')
 
         self.netcdf_dataset.createVariable('obs_flag', 'i1', ('time',), fill_value=INT_FILL_VALUE, zlib=True)
         self.netcdf_dataset['obs_flag'].long_name = 'obs_flag'
@@ -327,6 +378,33 @@ class DataWriter:
         self.netcdf_dataset['obspack_num'].comment = (
             'Unique observation index number across all data sets in the ObsPack data product. '
             'Range is from 1 to max_obspack_num')
+
+    def _optional_variables(self) -> list[str]:
+        """The optional variables the tracer writes, in the order of `OPTIONAL_VARIABLES`."""
+        written = set(self.config.tracer.columns.values())
+        return [name for name in OPTIONAL_VARIABLES if name in written]
+
+    def _create_optional_variables(self, kind: str) -> None:
+        """Create the optional variables of the tracer of one kind; see `OptionalVariable`."""
+        for name in self._optional_variables():
+            variable = OPTIONAL_VARIABLES[name]
+            if variable.kind != kind:
+                continue
+            if variable.string_length is not None:
+                dimension = f'string_of_{variable.string_length}chars'
+                if dimension not in self.netcdf_dataset.dimensions:
+                    self.netcdf_dataset.createDimension(dimension, variable.string_length)
+                self.netcdf_dataset.createVariable(name, 'S1', ('time', dimension), zlib=True)
+            else:
+                fill_value = INT_FILL_VALUE if variable.dtype == 'i4' else FLOAT_FILL_VALUE
+                self.netcdf_dataset.createVariable(
+                    name, variable.dtype, ('time',), fill_value=fill_value, zlib=True)
+            self.netcdf_dataset[name].long_name = variable.long_name
+            if variable.kind == 'measurement':
+                self.netcdf_dataset[name].units = self.config.tracer.value_units
+            self.netcdf_dataset[name].comment = variable.comment
+            if variable.provider_comment:
+                self.netcdf_dataset[name].provider_comment = variable.provider_comment
 
     def _fill_attributes(self):
         """
@@ -514,13 +592,8 @@ class DataWriter:
         variables['intake_height'] = self.height
         variables['qc_flag'] = self.data['Flag'].array
         variables['icos_datalevel'] = self.data['Level'].array
-        variables['icos_LTR'] = self.data['LTR'].array if 'LTR' in self.data.columns else np.zeros(self.data.shape[0])*np.nan
-        variables['icos_SMR'] = self.data['CMR'].array if 'CMR' in self.data.columns else np.zeros(self.data.shape[0])*np.nan
-        variables['icos_STTB'] = self.data['STTB'].array if 'STTB' in self.data.columns else np.zeros(self.data.shape[0])*np.nan
-        variables['quality_id'] = (
-            self.data['QualityId'].array if 'QualityId' in self.data.columns
-            else np.full(self.data.shape[0], INT_FILL_VALUE))
-        variables['instrument'] = self.data['InstrumentId'].array if 'InstrumentId' in self.data.columns else INT_FILL_VALUE
+        for source_column, name in self.config.tracer.columns.items():
+            variables[name] = self._optional_values(name, source_column)
         variables['obs_flag'] = 1
         variables['obs_num'] = np.arange(1, self.data.shape[0] + 1, 1)
         variables['obspack_num'] = np.arange(self.counter + 1, self.counter + self.data.shape[0] + 1, 1)
@@ -529,9 +602,38 @@ class DataWriter:
         variables['assimilation_concerns'] = 0
         return variables
 
+    def _optional_values(self, name: str, source_column: str) -> np.ndarray:
+        """
+        The values of an optional variable, from its source column. Rows without one, from a data
+        type whose files lack the column, are missing: NaN for floats, `INT_FILL_VALUE` for
+        integers and an empty string for strings.
+        """
+        variable = OPTIONAL_VARIABLES[name]
+        n_rows = self.data.shape[0]
+        values = self.data[source_column] if source_column in self.data.columns else None
+        if variable.string_length is not None:
+            if values is None:
+                return np.full(n_rows, '')
+            return np.array(['' if pd.isna(v) else str(v) for v in values])
+        if variable.dtype == 'i4':
+            if values is None:
+                return np.full(n_rows, INT_FILL_VALUE)
+            numbers = pd.to_numeric(values, errors='coerce')
+            unreadable = numbers.isna() & values.notna()
+            if unreadable.any():
+                print(
+                    f'Warning: {self.filename}: {unreadable.sum()} value(s) of column'
+                    f' {source_column} are not numbers; written as missing.')
+            return numbers.fillna(INT_FILL_VALUE).astype('int64').to_numpy()
+        if values is None:
+            return np.full(n_rows, np.nan)
+        return values.to_numpy(dtype=float)
+
     def _fill_netcdf_variables(self, variables: dict[str, Any]):
         for variable, values in variables.items():
-            if variable in ['datetime', 'obspack_id']:
+            if variable in ['datetime', 'obspack_id'] or (
+                    variable in OPTIONAL_VARIABLES
+                    and OPTIONAL_VARIABLES[variable].string_length is not None):
                 var_shape = self.netcdf_dataset[variable].shape
                 self.netcdf_dataset[variable][:] = \
                     np.array(values, f"S{var_shape[1]}").view("S1").reshape(var_shape)
@@ -550,18 +652,22 @@ class DataWriter:
         """
         new_values = np.asarray(values, dtype=float) * self.config.tracer.conversion_factor
         # Negative values are impossible for a mole fraction, but valid for tracers such as
-        # Delta-14C. `icos_STTB` is a bias and is always allowed to be negative. Sentinels are
-        # already gone by now; this only removes genuine negatives.
-        if variable != 'icos_STTB' and self.config.tracer.clip_negatives:
+        # Delta-14C, and for some variables, such as the bias `icos_STTB`, whatever the tracer.
+        # Sentinels are already gone by now; this only removes genuine negatives.
+        may_be_negative = variable in OPTIONAL_VARIABLES and OPTIONAL_VARIABLES[variable].may_be_negative
+        if not may_be_negative and self.config.tracer.clip_negatives:
             new_values[new_values < 0] = np.nan
         return new_values
 
     def _produce_csv_file(self, variables: dict[str, Any]):
         start_time = dt.datetime.now(dt.UTC)
+        optional_variables = self._optional_variables()
         order_of_variables = [
             'datetime', 'year', 'month', 'day', 'hour', 'minute', 'second',
             'time', 'start_time', 'time_interval', 'time_decimal', 'value', 'value_std_dev', 'nvalue',
-            'qc_flag', 'icos_datalevel', 'icos_LTR', 'icos_SMR', 'icos_STTB', 'quality_id', 'instrument',
+            'qc_flag', 'icos_datalevel',
+            *[name for name in optional_variables if OPTIONAL_VARIABLES[name].kind == 'measurement'],
+            *[name for name in optional_variables if OPTIONAL_VARIABLES[name].kind == 'identifier'],
             'latitude', 'longitude', 'altitude', 'intake_height', 'obs_flag', 'obs_num', 'obspack_num',
             'obspack_id'
         ]
@@ -575,6 +681,9 @@ class DataWriter:
         for variable in order_of_variables:
             if variable in MEASUREMENT_VARIABLES:
                 csv_data[variable] = self._convert_measurement(variable, variables[variable])
+            elif variable in OPTIONAL_VARIABLES and OPTIONAL_VARIABLES[variable].string_length is not None:
+                # An empty string would leave an empty column in a space-separated file.
+                csv_data[variable] = [value or TXT_STRING_FILL_VALUE for value in variables[variable]]
             elif variable in variables.keys():
                 csv_data[variable] = variables[variable]
             elif variable in ['year', 'month', 'day', 'hour', 'minute', 'second']:

@@ -78,6 +78,18 @@ COMMON_SENTINELS: dict[str, Sentinel] = {
     'NbPoints': Sentinel(-9),
 }
 
+# Source columns of the calendar timestamp of each row ('Year' to 'Minute').
+CALENDAR_COLUMNS = ('Year', 'Month', 'Day', 'Hour', 'Minute')
+
+# Source columns that every tracer handles in the same way, outside of `Tracer.columns`: the
+# number of points and the flag, written as 'nvalue' and 'qc_flag', and the decimal date, used
+# for the plots.
+CORE_COLUMNS = frozenset({'NbPoints', 'Flag', 'DecimalDate'})
+
+# Source columns of every layout that are left out of the product: the station and the sampling
+# height, which come from the metadata of the data object instead.
+COMMON_IGNORED_COLUMNS = frozenset({'Site', 'SamplingHeight'})
+
 
 @dataclass(frozen=True)
 class Sampling:
@@ -113,6 +125,15 @@ class Sampling:
             raise ValueError(
                 'A sampling has exactly one of a fixed interval, an interval column or start and'
                 ' end columns.')
+
+    @property
+    def source_columns(self) -> frozenset[str]:
+        """The source columns that time the rows."""
+        if self.start_column is not None and self.end_column is not None:
+            return frozenset({self.start_column, self.end_column})
+        if self.interval_in_days_column is not None:
+            return frozenset({*CALENDAR_COLUMNS, self.interval_in_days_column})
+        return frozenset(CALENDAR_COLUMNS)
 
 
 # Continuous measurements on site, averaged hourly by ICOS ATC.
@@ -165,7 +186,7 @@ class Tracer:
     # this; see `sentinels`.
     clip_negatives: bool
     # Units of the 'value' variable, and of every other variable expressed in the same units
-    # ('value_std_dev', 'icos_LTR', 'icos_SMR', 'icos_STTB').
+    # ('value_std_dev' and the optional measurement variables such as 'icos_LTR').
     value_units: str
     # CF standard name of the 'value' variable. An empty string means that no standard name
     # applies and that the attribute is left out of the netCDF file altogether.
@@ -194,6 +215,31 @@ class Tracer:
     # written to the product. One sentinel per column, as observed across every ATC data object
     # of the L2-2026.1 release; anything else that looks like one is reported when read.
     sentinels: dict[str, Sentinel]
+    # Every source column is accounted for by exactly one of the following fields, by
+    # `value_column` and `std_column`, by the sampling (`Sampling.source_columns`), or by
+    # `CORE_COLUMNS` and `COMMON_IGNORED_COLUMNS`. A column that is none of these is reported when
+    # read, so that a new or renamed column cannot go unnoticed.
+    # - Source column -> the optional variable of the product it is written to (see
+    #   `data_writer.OPTIONAL_VARIABLES`). Only the optional variables listed here are written, so
+    #   a tracer's product holds no variable that is always empty. ICOS quantities with no matching
+    #   ObsPack variable are written as 'icos_' followed by the source column name.
+    columns: dict[str, str]
+    # - Source columns read from the header of the file, for files that have no such column:
+    #   column -> regular expression whose single group captures the value, an integer, from the
+    #   header lines. The column still has to be listed in `columns`.
+    header_columns: dict[str, str]
+    # - Source columns deliberately left out of the product.
+    ignored_columns: frozenset[str]
+    # - Source columns left out because they are empty in every file. Reported if one is not, so
+    #   that it can be added to the product.
+    empty_columns: frozenset[str]
+
+    def known_columns(self) -> frozenset[str]:
+        """Every source column the tracer accounts for, written to the product or not."""
+        return frozenset({
+            self.value_column, self.std_column, *self.columns, *self.ignored_columns,
+            *self.empty_columns, *self.sampling.source_columns, *CORE_COLUMNS,
+            *COMMON_IGNORED_COLUMNS})
 
 
 def _greenhouse_gas(
@@ -234,7 +280,23 @@ def _greenhouse_gas(
         plot_label=plot_label,
         plot_unit_label=plot_unit_label,
         plot_limy=plot_limy,
-        sentinels={key: Sentinel(-999.99), 'Stdev': Sentinel(-9.99), **COMMON_SENTINELS})
+        sentinels={key: Sentinel(-999.99), 'Stdev': Sentinel(-9.99), **COMMON_SENTINELS},
+        # NRT files have no LTR, CMR and STTB, nor do a few historic ones; their rows get the fill
+        # value.
+        columns={
+            'InstrumentId': 'instrument', 'QualityId': 'quality_id', 'LTR': 'icos_LTR',
+            'CMR': 'icos_SMR', 'STTB': 'icos_STTB'},
+        header_columns={},
+        ignored_columns=frozenset({
+            # Level 2 and FastTrack: the QC bias, empty in most files, and the values computed
+            # without the spikes.
+            'QcBias', 'QcBiasUncertainty', f'{key}-WithoutSpikes', 'Stdev-WithoutSpikes',
+            'NbPoints-WithoutSpikes',
+            # NRT: the flags of the automatic quality control.
+            'InternalFlag', 'AutoDescriptiveFlag', 'ManualDescriptiveFlag',
+            # Historic: where the data comes from and the flag it originally had.
+            'Origin', 'OriginalFlag', 'DataOrigin'}),
+        empty_columns=frozenset())
 
 
 CO2_SCALE_WARNING = (
@@ -293,11 +355,20 @@ TRACERS: dict[str, Tracer] = {
         # deviation too.
         sentinels={
             'rn': Sentinel(-999.99, negatives_are_valid=True), 'Stdev': Sentinel(-999.99),
-            'NbPoints': COMMON_SENTINELS['NbPoints']}),
+            'NbPoints': COMMON_SENTINELS['NbPoints']},
+        # No LTR, CMR or STTB. 'BackgroundId' is an integer ID like 'QualityId'; what it refers
+        # to is still to be confirmed with the producer, and so are the attributes of its
+        # variable.
+        columns={
+            'InstrumentId': 'instrument', 'QualityId': 'quality_id',
+            'BackgroundId': 'icos_BackgroundId'},
+        header_columns={},
+        ignored_columns=frozenset(),
+        empty_columns=frozenset()),
     # Radiocarbon in CO2, reported as Delta-14C in per mil and measured by the ICOS Central
     # Radiocarbon Laboratory in air sampled over typically two weeks. Negative values are valid.
-    # The source files name their columns differently and provide neither QualityId nor
-    # InstrumentId.
+    # The source files name their columns differently, have no QualityId and give the instrument
+    # in their header only.
     # The CF standard name is the one for *uppercase* Delta-14C, that is the isotopic enrichment
     # corrected for fractionation using the 13C/12C ratio (Stuiver and Polach, 1977), which is
     # what the CRL reports. Its canonical unit is '1e-3', the udunits spelling of per mil. CF
@@ -338,7 +409,16 @@ TRACERS: dict[str, Tracer] = {
         sentinels={
             '14C': Sentinel(-999.99, negatives_are_valid=True),
             'WeightedStdErr': Sentinel(-9.99),
-            'NbPoints': COMMON_SENTINELS['NbPoints']}),
+            'NbPoints': COMMON_SENTINELS['NbPoints']},
+        # 'AnalyticalStdev', the standard deviation of the individual analyses, is only given
+        # when there are at least three of them, and is empty otherwise rather than a sentinel.
+        columns={'InstrumentId': 'instrument', 'AnalyticalStdev': 'icos_AnalyticalStdev'},
+        # The files have no InstrumentId column but name the instrument in their header:
+        # '# MEASUREMENT METHOD:  low level counting (LLC) (instrument Id 779)'.
+        header_columns={'InstrumentId': r'\(instrument Id (\d+)\)'},
+        # Always 'continuous', which the sampling already says.
+        ignored_columns=frozenset({'SamplingPattern'}),
+        empty_columns=frozenset({'SystematicalUncertainty'})),
 }
 
 # Radiocarbon in CO2 measured by the ICOS Central Radiocarbon Laboratory in flask samples, each
@@ -369,4 +449,17 @@ TRACERS['14co2-flask'] = replace(
     sentinels={
         '14c': Sentinel(-999.99, negatives_are_valid=True),
         'MeasUnc': Sentinel(-9.99),
-        'NbPoints': COMMON_SENTINELS['NbPoints']})
+        'EstRep': Sentinel(-999.99),
+        'ScalLink': Sentinel(-999.99),
+        'CombUnc': Sentinel(-999.99),
+        'NbPoints': COMMON_SENTINELS['NbPoints']},
+    # The flask sampling event identifies the air sample, which is what ObsPack's 'event_number'
+    # is for: relating the measurements of several species in the same sample. The flask is the
+    # container the air was sampled in. The sampler has no ObsPack counterpart.
+    columns={
+        'InstrumentId': 'instrument', 'FlaskSamplingId': 'event_number',
+        'FlaskId': 'air_sample_container_id', 'SamplerId': 'icos_SamplerId',
+        'EstRep': 'icos_EstRep', 'ScalLink': 'icos_ScalLink', 'CombUnc': 'icos_CombUnc'},
+    header_columns={},
+    ignored_columns=frozenset(),
+    empty_columns=frozenset())
