@@ -21,11 +21,12 @@ from icoscp_obspack.config import Config
 from icoscp_obspack.tracers import DATA_TYPE_DESCRIPTIONS, TRACERS
 from icoscp_obspack.utils import extract_temporal_components, get_hash_sum, timeit, year_fraction
 
-# Averaging interval of the input data, advertised to users through the netCDF attribute
-# 'dataset_data_frequency'. Time-averaged values are reported at the midpoint of the interval,
-# hence the half-interval offset applied to the reported time variables.
-DATA_FREQUENCY_IN_HOURS = 1.
-HALF_INTERVAL_IN_SEC = round(DATA_FREQUENCY_IN_HOURS * 3600 / 2)
+# How the time variables other than 'start_time' place a value in its averaging interval, as
+# worded in NOAA's ObsPack products. Each row's interval is reported in 'time_interval', since it
+# varies from row to row for some tracers.
+TIME_AVERAGING_COMMENT = (
+    'Time-averaged values are reported at the middle of the averaging interval (time_interval).'
+    ' For uneven averaging intervals times are rounded down to the nearest second.')
 
 # Reference point of the 'seconds since 1970-01-01T00:00:00Z' units of the time variables.
 EPOCH = pd.Timestamp('1970-01-01', tz='UTC')
@@ -76,7 +77,7 @@ class NetcdfFileInfoForUploader:
 
 class DataWriter:
     def __init__(
-            self, config: Config, filename: str, data: pd.DataFrame,
+            self, config: Config, filename: str, project: str, data: pd.DataFrame,
             station: Station, station_extra_info: StationExtraInfo, height: float,
             authors: list[AuthorWithWeight], citations: list[str],
             nc_cnt: int, row_counter: int, hashsums: list[str],
@@ -87,6 +88,8 @@ class DataWriter:
         self.obspack_creation_date = obspack_creation_date
         self.dataset_creation_data = dataset_creation_data
         self.filename = filename
+        # ObsPack project of the dataset, such as 'tower-insitu'.
+        self.project = project
         self.path_to_netcdf_file = Path(self.config.nc, f'{filename}.nc')
         self.data = data
         self.height = height
@@ -144,43 +147,35 @@ class DataWriter:
         self.netcdf_dataset['time'].long_name = 'sample_time_in_seconds_since_january_1_1970'
         self.netcdf_dataset['time'].units = 'seconds since 1970-01-01T00:00:00Z'
         self.netcdf_dataset['time'].comment = (
-            'POSIX time. Number of seconds since January 1, 1970 in UTC. Time-averaged values are reported'
-            ' at the midpoint of the averaging interval (dataset_data_frequency). For uneven averaging'
-            ' intervals times are rounded down to the nearest second. Averaging interval is specified'
-            ' through global attribute dataset_data_frequency (per hour)')
+            f'POSIX time. Number of seconds since January 1, 1970 in UTC. {TIME_AVERAGING_COMMENT}')
 
         self.netcdf_dataset.createVariable('start_time', 'i4', ('time',), zlib=True)
         self.netcdf_dataset['start_time'].long_name = 'sample_start_time_in_seconds_since_january_1_1970'
         self.netcdf_dataset['start_time'].units = 'seconds since 1970-01-01T00:00:00Z'
         self.netcdf_dataset['start_time'].comment = (
-            'POSIX time. Number of seconds since January 1, 1970 in UTC. Time-averaged values are reported'
-            ' at the beginning of the averaging interval (dataset_data_frequency). For uneven averaging'
-            ' intervals times are rounded down to the nearest second. Averaging interval is specified'
-            ' through global attribute dataset_data_frequency (per hour)')
+            'POSIX start time. Number of seconds since January 1, 1970 in UTC. Beginning of the'
+            ' averaging interval (time_interval).')
+
+        self.netcdf_dataset.createVariable('time_interval', 'i4', ('time',), zlib=True)
+        self.netcdf_dataset['time_interval'].long_name = 'sample_time_interval_in_seconds'
+        self.netcdf_dataset['time_interval'].units = 'seconds'
+        self.netcdf_dataset['time_interval'].comment = 'Total number of seconds of the averaging interval.'
 
         self.netcdf_dataset.createVariable('datetime', 'S1', ('time', 'string_of_20chars',), zlib=True)
         self.netcdf_dataset['datetime'].long_name = 'air_sample_date_and_time_in_UTC'
         self.netcdf_dataset['datetime'].comment = (
-            'Air sample date and time in UTC ISO 8601 format. Time-averaged values are reported at'
-            ' the midpoint of the averaging interval (dataset_data_frequency). For uneven averaging'
-            ' intervals times are rounded down to the nearest second. Averaging interval is specified'
-            ' through global attribute dataset_data_frequency (per hour)')
+            f'Air sample date and time in UTC ISO 8601 format. {TIME_AVERAGING_COMMENT}')
 
         self.netcdf_dataset.createVariable('time_decimal', 'f8', ('time',), zlib=True)
         self.netcdf_dataset['time_decimal'].long_name = 'sample_decimal_year_in_UTC'
-        self.netcdf_dataset['time_decimal'].comment = (
-            'Decimal year in UTC. Time-averaged values are reported at the midpoint of the averaging'
-            ' interval (dataset_data_frequency). For uneven averaging intervals times are rounded down to'
-            ' the nearest second.')
+        self.netcdf_dataset['time_decimal'].comment = f'Decimal year in UTC. {TIME_AVERAGING_COMMENT}'
 
         self.netcdf_dataset.createVariable(
             'time_components', 'i2', ('time', 'calendar_components',), fill_value=-9, zlib=True)
         self.netcdf_dataset['time_components'].long_name = 'integer_components_of_UTC_date/time'
         self.netcdf_dataset['time_components'].order = 'year, month, day, hour, minute, second'
         self.netcdf_dataset['time_components'].comment = (
-            'Calendar time components as integers. Times and dates are UTC. Time-averaged values are'
-            ' reported at the midpoint of the averaging interval (dataset_data_frequency). For uneven'
-            ' averaging intervals times are rounded down to the nearest second.')
+            f'Calendar time components as integers. Times and dates are UTC. {TIME_AVERAGING_COMMENT}')
 
         self.netcdf_dataset.createVariable(
             'solartime_components', 'i2', ('time', 'calendar_components',), fill_value=-9, zlib=True)
@@ -188,9 +183,7 @@ class DataWriter:
         self.netcdf_dataset['solartime_components'].order = 'year, month, day, hour, minute, second'
         self.netcdf_dataset['solartime_components'].comment = (
             'Calendar local solar time components as integers. UTC time is converted to local solar'
-            ' time based on longitude and day-of-year. Time-averaged values are reported at the midpoint'
-            ' of the averaging interval (dataset_data_frequency). For uneven averaging intervals times are'
-            ' rounded down to the nearest second.')
+            f' time based on longitude and day-of-year. {TIME_AVERAGING_COMMENT}')
 
         tracer = self.config.tracer
         self.netcdf_dataset.createVariable('value', 'f4', ('time',), fill_value=FLOAT_FILL_VALUE, zlib=True)
@@ -378,12 +371,12 @@ class DataWriter:
                 ' product and the corresponding release of other ObsPacks if applicable.'),
             'dataset_alternative_names_comment': '',
             'dataset_parameter': self.config.tracer.key,
-            'dataset_project': 'surface-insitu or tower-insitu',
+            'dataset_project': self.project,
             'dataset_platform': 'fixed',
             'dataset_map': (
                 f'https://meta.icos-cp.eu/station/?station=/resources/stations/AS_{self.station.id}'
                 '&icon=https://static.icos-cp.eu/share/stations/icons/as.png'),
-            'dataset_selection': f'all hourly data from {self.height} magl intake',
+            'dataset_selection': f'{self.config.tracer.sampling.selection} from {self.height} magl intake',
             'dataset_selection_tag': f'all-{self.height}magl',
             'dataset_comment': (
                 'Please note that some datasets included in past Obspack releases are now provided'
@@ -393,8 +386,7 @@ class DataWriter:
             'dataset_calibration_scale': self.config.tracer.calibration_scale,
             'dataset_start_date': self.data.index[0].isoformat().replace('+00:00', 'Z'),
             'dataset_stop_date': self.data.index[-1].isoformat().replace('+00:00', 'Z'),
-            'dataset_data_frequency': DATA_FREQUENCY_IN_HOURS,
-            'dataset_data_frequency_unit': 'hour',
+            **self._data_frequency_attributes(),
             'dataset_time_window_lst': '0-23',
             'dataset_time_window_utc': '0-23',
             'dataset_time_window_exclusion': 'F',
@@ -474,22 +466,41 @@ class DataWriter:
 
         self.netcdf_dataset.setncatts(attributes)
 
+    def _data_frequency_attributes(self) -> dict[str, Any]:
+        """
+        The 'dataset_data_frequency' attributes, for data sampled at a fixed interval. Left out
+        where the interval varies from row to row, as NOAA does for flask data; 'time_interval'
+        holds each row's interval in every case.
+        """
+        fixed_interval = self.config.tracer.sampling.fixed_interval
+        if fixed_interval is None:
+            return {}
+        return {
+            'dataset_data_frequency': fixed_interval / dt.timedelta(hours=1),
+            'dataset_data_frequency_unit': 'hour'}
+
     def _calculate_variables(self) -> dict[str, Any]:
         variables: dict[str, Any] = {}
+        # Each row is timed by the start of the interval it covers (the index) and the length of
+        # that interval ('Duration'), and reported at its middle, rounded down to the second.
         index: pd.DatetimeIndex = self.data.index
-        # Convert to seconds since the epoch. Subtracting a Timestamp and floor-dividing by a
-        # Timedelta is independent of the resolution of the index, unlike `astype('int64')`, which
-        # returns the underlying integers in whatever unit the index happens to carry (that unit
-        # depends on the pandas version and on how the index was built).
-        timestamps = (index - EPOCH) // pd.Timedelta('1s')
-        index_mid = index + dt.timedelta(seconds=HALF_INTERVAL_IN_SEC)
+        # Convert to seconds. Subtracting a Timestamp and floor-dividing by a Timedelta is
+        # independent of the resolution of the index, unlike `astype('int64')`, which returns the
+        # underlying integers in whatever unit the index happens to carry (that unit depends on
+        # the pandas version and on how the index was built).
+        start_times = ((index - EPOCH) // pd.Timedelta('1s')).to_numpy()
+        intervals = (pd.to_timedelta(self.data['Duration']) // pd.Timedelta('1s')).to_numpy()
+        half_intervals = intervals // 2
+        index_mid = index + pd.to_timedelta(half_intervals, unit='s')
         time_before_calculating_temporal_variables = dt.datetime.now(dt.UTC)
-        variables['start_time'] = timestamps
-        variables['time'] = timestamps + HALF_INTERVAL_IN_SEC
+        variables['start_time'] = start_times
+        variables['time'] = start_times + half_intervals
+        variables['time_interval'] = intervals
         variables['datetime'] = [t.isoformat().replace('+00:00', 'Z') for t in index_mid]
         variables['time_decimal'] = [year_fraction(t) for t in index_mid]
-        variables['time_components'] = [extract_temporal_components(i, HALF_INTERVAL_IN_SEC) for i in index]
-        variables['solartime_components'] = [extract_temporal_components(i, HALF_INTERVAL_IN_SEC + self.station_extra_info.timezone * 3600) for i in index]
+        variables['time_components'] = [extract_temporal_components(t) for t in index_mid]
+        variables['solartime_components'] = [
+            extract_temporal_components(t, self.station_extra_info.timezone * 3600) for t in index_mid]
         _ = timeit(time_before_calculating_temporal_variables, f'        Calculate time variables for {self.filename}', self.config.print_timing_messages)
         variables['value'] = self.data['Meas'].array
         variables['value_std_dev'] = self.data['Stdev'].array
@@ -549,20 +560,16 @@ class DataWriter:
         start_time = dt.datetime.now(dt.UTC)
         order_of_variables = [
             'datetime', 'year', 'month', 'day', 'hour', 'minute', 'second',
-            'time', 'start_time', 'time_decimal', 'value', 'value_std_dev', 'nvalue',
+            'time', 'start_time', 'time_interval', 'time_decimal', 'value', 'value_std_dev', 'nvalue',
             'qc_flag', 'icos_datalevel', 'icos_LTR', 'icos_SMR', 'icos_STTB', 'quality_id', 'instrument',
             'latitude', 'longitude', 'altitude', 'intake_height', 'obs_flag', 'obs_num', 'obspack_num',
             'obspack_id'
         ]
-        index: pd.DatetimeIndex = self.data.index
-        time_components: dict[str, Any] = {
-            'year': index.year,
-            'month': index.month,
-            'day': index.day,
-            'hour': index.hour,
-            'minute': index.minute,
-            'second': index.second
-        }
+        # The same calendar components as the netCDF variable 'time_components', at the middle of
+        # each row's interval like 'datetime'.
+        time_components: dict[str, Any] = dict(zip(
+            ['year', 'month', 'day', 'hour', 'minute', 'second'],
+            np.array(variables['time_components']).reshape(-1, 6).T, strict=True))
         csv_data = pd.DataFrame(columns=order_of_variables)
         time_after_initializing_csv = timeit(start_time, f'        Initialize CSV data table for {self.filename}', self.config.print_timing_messages)
         for variable in order_of_variables:

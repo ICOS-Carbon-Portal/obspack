@@ -11,6 +11,7 @@ application reads these fields rather than branching on the tracer's identity.
 """
 # Standard library imports.
 from dataclasses import dataclass
+from datetime import timedelta
 
 CPMETA = 'http://meta.icos-cp.eu/resources/cpmeta/'
 
@@ -68,6 +69,44 @@ COMMON_SENTINELS: dict[str, Sentinel] = {
 
 
 @dataclass(frozen=True)
+class Sampling:
+    """How the air measured for a tracer is sampled.
+
+    Decides the time interval each row of a source file covers, and how the produced datasets
+    describe themselves. Every row is reported in the product at the middle of its interval.
+    """
+
+    # Second half of the ObsPack project ('surface-insitu', 'tower-integrated', ...), used in the
+    # 'dataset_project' netCDF attribute and in the name of every produced file. The first half
+    # is 'tower' for stations sampling at several heights and 'surface' for the others.
+    project: str
+    # What the dataset holds, as in the 'dataset_selection' netCDF attribute:
+    # '{selection} from {height} magl intake'.
+    selection: str
+    # Interval covered by every row, when it is the same for all of them; the source timestamp
+    # is its start. Reported as the 'dataset_data_frequency' netCDF attribute.
+    fixed_interval: timedelta | None = None
+    # Source column holding the length of each row's interval in days, when it varies by row;
+    # the source timestamp is again its start.
+    interval_in_days_column: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.fixed_interval is None) == (self.interval_in_days_column is None):
+            raise ValueError('A sampling has either a fixed interval or an interval column.')
+
+
+# Continuous measurements on site, averaged hourly by ICOS ATC.
+HOURLY_IN_SITU = Sampling(
+    project='insitu', selection='all hourly data', fixed_interval=timedelta(hours=1))
+
+# Air sampled continuously over typically two weeks and analysed afterwards in a laboratory, as
+# done for radiocarbon. The source files give the length of the integration in whole days.
+INTEGRATED = Sampling(
+    project='integrated', selection='all integrated samples',
+    interval_in_days_column='IntegrationTime')
+
+
+@dataclass(frozen=True)
 class Tracer:
     """Everything the application needs to know about one of the tracers it supports."""
 
@@ -80,6 +119,8 @@ class Tracer:
     std_column: str
     # Data type -> data object specification URI.
     specs: dict[str, str]
+    # How the air is sampled, which decides the time interval each row covers.
+    sampling: Sampling
     # Base of the unique per-dataset ID counter in the ObsPack product.
     first_dataset_id: int
     # Source values are multiplied by this before being written to the netCDF file.
@@ -140,6 +181,7 @@ def _greenhouse_gas(
             'L2': f'{CPMETA}atc{capitalized_key}L2DataObject',
             'fasttrack': FASTTRACK_SPEC,
             'nrt': f'{CPMETA}atc{capitalized_key}NrtGrowingDataObject'},
+        sampling=HOURLY_IN_SITU,
         first_dataset_id=first_dataset_id,
         conversion_factor=conversion_factor,
         clip_negatives=True,
@@ -192,6 +234,7 @@ TRACERS: dict[str, Tracer] = {
             'L2': f'{CPMETA}atcRnL2DataObject',
             'fasttrack': FASTTRACK_SPEC,
             'nrt': f'{CPMETA}atcRnNrtGrowingDataObject'},
+        sampling=HOURLY_IN_SITU,
         first_dataset_id=5000,
         conversion_factor=1.0,
         clip_negatives=False,
@@ -213,8 +256,8 @@ TRACERS: dict[str, Tracer] = {
         sentinels={
             'rn': Sentinel(-999.99, negatives_are_valid=True), 'Stdev': Sentinel(-999.99),
             'NbPoints': COMMON_SENTINELS['NbPoints']}),
-    # Radiocarbon in CO2, reported as Delta-14C in per mil and measured from integrated or flask
-    # sampling by the ICOS Central Radiocarbon Laboratory. Negative values are valid.
+    # Radiocarbon in CO2, reported as Delta-14C in per mil and measured by the ICOS Central
+    # Radiocarbon Laboratory in air sampled over typically two weeks. Negative values are valid.
     # The source files name their columns differently and provide neither QualityId nor
     # InstrumentId.
     # The CF standard name is the one for *uppercase* Delta-14C, that is the isotopic enrichment
@@ -230,6 +273,7 @@ TRACERS: dict[str, Tracer] = {
             'L2': f'{CPMETA}atcC14L2DataObject',
             'fasttrack': f'{CPMETA}atcC14FastTrackNrtDataObject',
             'nrt': f'{CPMETA}atcC14NrtDataObject'},
+        sampling=INTEGRATED,
         first_dataset_id=6000,
         conversion_factor=1.0,
         clip_negatives=False,

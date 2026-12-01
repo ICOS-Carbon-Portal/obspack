@@ -41,6 +41,7 @@ from icoscp_obspack.tracers import (
     FASTTRACK_SPEC,
     GOOD_FLAGS_PER_TYPE,
     SENTINEL_VALUE_FLAG,
+    Sampling,
     Tracer,
 )
 from icoscp_obspack.utils import timeit
@@ -328,16 +329,14 @@ def main():
         station_extra_info = extract_station_extra_info(icos_stations, station_id, c.file_icos_stations)
         for sampling_height, sampling_height_content in station_content.items():
             writing_sampling_height_data_start_time = datetime.now(tz=UTC)
-            # If a station has more than one measurement height, it is considered a "tower-insitu".
-            # If a station has one measurement height, it is considered a "surface-insitu".
-            if n_heights > 1:
-                filename = '_'.join([
-                    c.tracer.key, station_id.lower(), 'tower-insitu', str(station_extra_info.lab_id),
-                    f'{int(sampling_height)}magl'])
-            else:
-                filename = '_'.join([
-                    c.tracer.key, station_id.lower(), 'surface-insitu', str(station_extra_info.lab_id),
-                    f'{int(sampling_height)}magl'])
+            # A station with more than one sampling height is a tower ('tower-insitu'), one with a
+            # single height a surface station ('surface-insitu'); the second half of the project
+            # depends on how the tracer is sampled.
+            platform = 'tower' if n_heights > 1 else 'surface'
+            project = f'{platform}-{c.tracer.sampling.project}'
+            filename = '_'.join([
+                c.tracer.key, station_id.lower(), project, str(station_extra_info.lab_id),
+                f'{int(sampling_height)}magl'])
 
             if c.do_png:
                 plot_timeseries_station(
@@ -349,7 +348,7 @@ def main():
 
             try:
                 data_writer = DataWriter(
-                    config=c, filename=filename, data=sampling_height_content.data,
+                    config=c, filename=filename, project=project, data=sampling_height_content.data,
                     station=sampling_height_content.station_meta, station_extra_info=station_extra_info,
                     height=sampling_height, authors=sampling_height_content.authors,
                     citations=sampling_height_content.citations, nc_cnt=dataset_id, row_counter=row_counter,
@@ -550,6 +549,8 @@ def load_datasets(
         Passed on to `get_dataset`.
     :return:
         One `LoadedDataset` per data object holding data about `tracer`, in the order of `dobjs`.
+        Each row is timed by its 'Datetime', the start of the interval it covers, and its
+        'Duration', the length of that interval.
     """
 
     def get_datetime(s: pd.Series) -> datetime:
@@ -567,11 +568,18 @@ def load_datasets(
                     {'DecimalDate': 'JulDate', tracer.value_column: 'Meas',
                      tracer.std_column: 'Stdev'}, axis=1)
                 dataset['Datetime'] = dataset.apply(get_datetime, axis=1)
+                dataset['Duration'] = sampling_intervals(dataset, tracer.sampling)
                 dataset['Level'] = DATA_LEVEL_PER_TYPE[data_type]
                 if use_flags:
                     dataset = dataset[dataset['Flag'].isin(GOOD_FLAGS_PER_TYPE[data_type])]
                 loaded_datasets.append(LoadedDataset(dobj=dobj, data_type=data_type, data=dataset))
     return loaded_datasets
+
+def sampling_intervals(dataset: pd.DataFrame, sampling: Sampling) -> pd.Series:
+    """The length of the time interval covered by each row of a source dataset."""
+    if sampling.fixed_interval is not None:
+        return pd.Series(pd.Timedelta(sampling.fixed_interval), index=dataset.index)
+    return pd.to_timedelta(dataset[sampling.interval_in_days_column], unit='D')
 
 def combine_datasets(
         loaded_datasets: list[LoadedDataset], station_id: str, sampling_height: float,
