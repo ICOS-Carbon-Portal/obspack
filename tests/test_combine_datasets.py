@@ -338,6 +338,29 @@ def test_load_datasets_uses_the_alternate_columns_of_a_tracer(stub_get_dataset):
     assert tracer.std_column not in data.columns
 
 
+def test_load_datasets_times_hourly_rows_by_the_hour(stub_get_dataset):
+    stub_get_dataset['l2'] = raw_frame(utc(2020), 3, 'O')
+
+    result = load_datasets([StubDobj('l2', 'L2')], TRACER, False, 'unused', True)
+
+    assert result[0].data['Duration'].tolist() == [pd.Timedelta(hours=1)] * 3
+
+
+def test_load_datasets_times_integrated_samples_by_their_integration_time(stub_get_dataset):
+    """Integrated radiocarbon samples each cover a number of days given in the file."""
+    tracer = TRACERS['14co2']
+    frame = raw_frame(
+        utc(2020), 2, 'O', value_column=tracer.value_column, std_column=tracer.std_column)
+    frame['IntegrationTime'] = [14, 13]
+    stub_get_dataset['l2'] = frame
+
+    result = load_datasets([StubDobj('l2', 'L2', tracer=tracer)], tracer, False, 'unused', True)
+
+    data = result[0].data
+    assert data['Datetime'].iloc[0] == utc(2020)                # the start of the integration
+    assert data['Duration'].tolist() == [pd.Timedelta(days=14), pd.Timedelta(days=13)]
+
+
 def test_load_datasets_ignores_data_types_a_tracer_does_not_provide(stub_get_dataset):
     """Radon has no historic data, so that specification never matches one of its objects."""
     tracer = TRACERS['rn']

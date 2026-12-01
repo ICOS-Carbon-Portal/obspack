@@ -134,7 +134,9 @@ in such cases, for example using the variables `tracers_to_skip`,
     the affected datasets will not be deprecating their previous version by
     default. In such cases, the `json` files created by running the script have
     to be updated manually to guarantee that the proper datasets are deprecated
-    by the new ones.
+    by the new ones. The same applies to the first `14co2` release made after
+    the integrated radiocarbon samples were renamed from `surface-insitu` and
+    `tower-insitu` to `surface-integrated` and `tower-integrated`.
 <hr>
 
 #### Yaml configuration

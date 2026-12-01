@@ -1,9 +1,15 @@
 """Tests for the pure helpers of the netCDF and .txt writer."""
+# Standard library imports.
+from datetime import timedelta
+from types import SimpleNamespace
+
 # Related third party imports.
+import pandas as pd
 import pytest
 
 # Local application/library specific imports.
-from icoscp_obspack.data_writer import without_ncdump_type_suffixes
+from icoscp_obspack.data_writer import DataWriter, without_ncdump_type_suffixes
+from icoscp_obspack.tracers import INTEGRATED, TRACERS, Sampling
 
 
 @pytest.mark.parametrize(
@@ -18,3 +24,64 @@ def test_ncdump_type_suffixes_are_removed(ncdump_value, expected):
 @pytest.mark.parametrize('ncdump_value', ['-9', '934.', '-1.e+34', '2015.67129'])
 def test_numbers_without_a_suffix_are_left_alone(ncdump_value):
     assert without_ncdump_type_suffixes(ncdump_value) == ncdump_value
+
+
+# --------------------------------------------------------------------------------------------
+# Timing of the rows
+# --------------------------------------------------------------------------------------------
+
+def writer(tracer_key: str, starts: list[str], durations: list[timedelta]) -> DataWriter:
+    """A DataWriter holding just what `_calculate_variables` reads, without opening a file."""
+    data = pd.DataFrame(
+        {'Meas': 1.0, 'Stdev': 0.1, 'NbPoints': 1, 'Flag': 'O', 'Level': 2,
+         'Duration': durations},
+        index=pd.DatetimeIndex(pd.to_datetime(starts, utc=True), name='Datetime'))
+    data_writer = DataWriter.__new__(DataWriter)
+    data_writer.config = SimpleNamespace(tracer=TRACERS[tracer_key], print_timing_messages=False)
+    data_writer.data = data
+    data_writer.station = SimpleNamespace(location=None)
+    data_writer.station_extra_info = SimpleNamespace(timezone=1.0)
+    data_writer.height = 10.0
+    data_writer.counter = 0
+    data_writer.obspack_name = 'obspack'
+    data_writer.filename = 'dataset'
+    return data_writer
+
+
+def test_hourly_values_are_reported_at_the_half_hour():
+    variables = writer('co2', ['2020-01-01T10:00Z'], [timedelta(hours=1)])._calculate_variables()
+
+    assert variables['time_interval'].tolist() == [3600]
+    assert variables['time'][0] - variables['start_time'][0] == 1800
+    assert variables['datetime'] == ['2020-01-01T10:30:00Z']
+    assert variables['time_components'] == [[2020, 1, 1, 10, 30, 0]]
+    assert variables['solartime_components'] == [[2020, 1, 1, 11, 30, 0]]
+
+
+def test_integrated_samples_are_reported_at_the_middle_of_their_own_interval():
+    variables = writer(
+        '14co2', ['2020-01-01T00:00Z', '2020-01-15T00:00Z'],
+        [timedelta(days=14), timedelta(days=13)])._calculate_variables()
+
+    assert variables['time_interval'].tolist() == [14 * 86400, 13 * 86400]
+    assert variables['datetime'] == ['2020-01-08T00:00:00Z', '2020-01-21T12:00:00Z']
+    assert variables['time_components'][1] == [2020, 1, 21, 12, 0, 0]
+
+
+def test_only_a_fixed_interval_is_reported_as_the_data_frequency():
+    assert writer('co2', [], [])._data_frequency_attributes() == {
+        'dataset_data_frequency': 1.0, 'dataset_data_frequency_unit': 'hour'}
+    assert writer('14co2', [], [])._data_frequency_attributes() == {}
+
+
+def test_radiocarbon_is_not_described_as_hourly_in_situ_data():
+    assert TRACERS['14co2'].sampling == INTEGRATED
+    assert TRACERS['14co2'].sampling.project == 'integrated'
+
+
+@pytest.mark.parametrize(
+    ('fixed_interval', 'interval_in_days_column'),
+    [(None, None), (timedelta(hours=1), 'IntegrationTime')])
+def test_a_sampling_has_exactly_one_way_of_timing_its_rows(fixed_interval, interval_in_days_column):
+    with pytest.raises(ValueError):
+        Sampling('insitu', 'all data', fixed_interval, interval_in_days_column)

@@ -1,5 +1,5 @@
 # Standard library imports.
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -33,8 +33,13 @@ def plot_timeseries_station(
     dataset_no_tz = dataset.copy()
     dataset_no_tz.index = dataset_no_tz.index.tz_localize(None)
     time_before_filtering = datetime.now(tz=timezone.utc)
+    # The curve fit interpolates the data at the sampling interval; where that interval varies,
+    # the fit works it out from the data (an interval of 0).
+    fixed_interval = config.tracer.sampling.fixed_interval
+    sample_interval_in_days = fixed_interval / timedelta(days=1) if fixed_interval is not None else 0
     try:
-        dataset_filtered = ghg_filter_ts(dataset_no_tz['JulDate'], dataset_no_tz['Meas'])
+        dataset_filtered = ghg_filter_ts(
+            dataset_no_tz['JulDate'], dataset_no_tz['Meas'], sampleInterval=sample_interval_in_days)
     except (ValueError, TypeError):
         print(
             f'The trend and smoothed curve could not be calculated for station {station_id} at sampling'
