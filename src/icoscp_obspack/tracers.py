@@ -10,17 +10,28 @@ Adding a tracer means adding a descriptor to `TRACERS` and nothing else: the res
 application reads these fields rather than branching on the tracer's identity.
 """
 # Standard library imports.
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 
 CPMETA = 'http://meta.icos-cp.eu/resources/cpmeta/'
 
-# One FastTrack specification is shared by CO2, CH4, N2O, CO and Rn. Despite its name, each
-# object still holds a single tracer; it is the specification that does not distinguish them, so
-# the tracer has to be read from the file name, whose last underscore-separated token before the
-# archive extension names it ('..._WAO_10.0_CTS_RN.zip'). Tracers whose 'fasttrack' spec is this
-# one need that disambiguation, the others do not.
+# One FastTrack specification is shared by CO2, CH4, N2O, CO and Rn.
 FASTTRACK_SPEC = f'{CPMETA}atcGHGFastTrackNRTDataObject'
+
+# The flask specifications, each shared by every species measured in flask samples (CO2, CH4,
+# N2O, CO, H2, SF6, the isotopic ratios of CO2, O2/N2 and 14C).
+FLASK_L2_SPEC = f'{CPMETA}atcFlaskDataObject'
+FLASK_FASTTRACK_SPEC = f'{CPMETA}atcFlaskFastTrackDataObject'
+FLASK_NRT_SPEC = f'{CPMETA}atcFlaskNrtDataObject'
+# Generic, non-ICOS flask data in the ICOS format.
+GENERIC_FLASK_SPEC = f'{CPMETA}genFlaskFastTrackDataObject'
+
+# Specifications shared by several tracers. Each of their objects still holds a single tracer; it
+# is the specification that does not distinguish them, so the tracer has to be read from the file
+# name, whose last underscore-separated token before the extension names it
+# ('..._WAO_10.0_CTS_RN.zip', '..._HPB_131.0_1480_FLASK_14C.zip'); see `Tracer.file_name_token`.
+SHARED_SPECS = frozenset({
+    FASTTRACK_SPEC, FLASK_L2_SPEC, FLASK_FASTTRACK_SPEC, FLASK_NRT_SPEC, GENERIC_FLASK_SPEC})
 
 # ICOS data release level per data type. Shared by all tracers.
 DATA_LEVEL_PER_TYPE: dict[str, int] = {'historic': 0, 'L2': 2, 'fasttrack': 15, 'nrt': 1}
@@ -83,16 +94,25 @@ class Sampling:
     # What the dataset holds, as in the 'dataset_selection' netCDF attribute:
     # '{selection} from {height} magl intake'.
     selection: str
-    # Interval covered by every row, when it is the same for all of them; the source timestamp
-    # is its start. Reported as the 'dataset_data_frequency' netCDF attribute.
+    # Each row's interval is given in one of three ways, exactly one of which is set:
+    # - the interval covered by every row, when it is the same for all of them, the source
+    #   timestamp (columns 'Year' to 'Minute') being its start. Reported as the
+    #   'dataset_data_frequency' netCDF attribute;
     fixed_interval: timedelta | None = None
-    # Source column holding the length of each row's interval in days, when it varies by row;
-    # the source timestamp is again its start.
+    # - a source column holding the length of each row's interval in whole days, the source
+    #   timestamp being again its start;
     interval_in_days_column: str | None = None
+    # - source columns holding the start and the end of each row's interval as ISO 8601 times.
+    start_column: str | None = None
+    end_column: str | None = None
 
     def __post_init__(self) -> None:
-        if (self.fixed_interval is None) == (self.interval_in_days_column is None):
-            raise ValueError('A sampling has either a fixed interval or an interval column.')
+        ways = [self.fixed_interval, self.interval_in_days_column, self.end_column]
+        if sum(way is not None for way in ways) != 1 or (
+                (self.start_column is None) != (self.end_column is None)):
+            raise ValueError(
+                'A sampling has exactly one of a fixed interval, an interval column or start and'
+                ' end columns.')
 
 
 # Continuous measurements on site, averaged hourly by ICOS ATC.
@@ -105,20 +125,34 @@ INTEGRATED = Sampling(
     project='integrated', selection='all integrated samples',
     interval_in_days_column='IntegrationTime')
 
+# Air collected in a flask, typically over an hour, and analysed afterwards in a laboratory.
+FLASK = Sampling(
+    project='flask', selection='all flask samples',
+    start_column='SamplingStart', end_column='SamplingEnd')
+
 
 @dataclass(frozen=True)
 class Tracer:
     """Everything the application needs to know about one of the tracers it supports."""
 
-    # Identity. Used as the configuration value, the output directory, the first component of
-    # every produced file name and the 'dataset_parameter' netCDF attribute.
+    # Identity. Used as the configuration value, the output directory and the name of the
+    # ObsPack release.
     key: str
+    # The measured quantity in ObsPack terms: the first component of every produced file name
+    # and the 'dataset_parameter' netCDF attribute. Differs from `key` where one quantity is
+    # sampled in several ways, each a tracer of its own ('14co2' for '14co2' and '14co2-flask').
+    parameter: str
     # Source columns holding the measured value and its standard deviation. Renamed to 'Meas'
     # and 'Stdev' when a data file is read.
     value_column: str
     std_column: str
-    # Data type -> data object specification URI.
+    # Data object specification URI -> data type. Several specifications may provide the same
+    # data type.
     specs: dict[str, str]
+    # Names the tracer in the file names of the objects of a specification shared with other
+    # tracers (see `SHARED_SPECS`), in lower case: the last underscore-separated token of the file
+    # name before its extension.
+    file_name_token: str
     # How the air is sampled, which decides the time interval each row covers.
     sampling: Sampling
     # Base of the unique per-dataset ID counter in the ObsPack product.
@@ -174,13 +208,15 @@ def _greenhouse_gas(
     """
     return Tracer(
         key=key,
+        parameter=key,
         value_column=key,
         std_column='Stdev',
         specs={
-            'historic': f'{CPMETA}atc{capitalized_key}Product',
-            'L2': f'{CPMETA}atc{capitalized_key}L2DataObject',
-            'fasttrack': FASTTRACK_SPEC,
-            'nrt': f'{CPMETA}atc{capitalized_key}NrtGrowingDataObject'},
+            f'{CPMETA}atc{capitalized_key}Product': 'historic',
+            f'{CPMETA}atc{capitalized_key}L2DataObject': 'L2',
+            FASTTRACK_SPEC: 'fasttrack',
+            f'{CPMETA}atc{capitalized_key}NrtGrowingDataObject': 'nrt'},
+        file_name_token=key,
         sampling=HOURLY_IN_SITU,
         first_dataset_id=first_dataset_id,
         conversion_factor=conversion_factor,
@@ -228,12 +264,14 @@ TRACERS: dict[str, Tracer] = {
     # under the specification shared with the greenhouse gases rather than under one of its own.
     'rn': Tracer(
         key='rn',
+        parameter='rn',
         value_column='rn',
         std_column='Stdev',
         specs={
-            'L2': f'{CPMETA}atcRnL2DataObject',
-            'fasttrack': FASTTRACK_SPEC,
-            'nrt': f'{CPMETA}atcRnNrtGrowingDataObject'},
+            f'{CPMETA}atcRnL2DataObject': 'L2',
+            FASTTRACK_SPEC: 'fasttrack',
+            f'{CPMETA}atcRnNrtGrowingDataObject': 'nrt'},
+        file_name_token='rn',
         sampling=HOURLY_IN_SITU,
         first_dataset_id=5000,
         conversion_factor=1.0,
@@ -267,12 +305,15 @@ TRACERS: dict[str, Tracer] = {
     # metadata that standard is NIST SRM 4990C, the oxalic acid II of Stuiver and Polach.
     '14co2': Tracer(
         key='14co2',
+        parameter='14co2',
         value_column='14C',
         std_column='WeightedStdErr',
         specs={
-            'L2': f'{CPMETA}atcC14L2DataObject',
-            'fasttrack': f'{CPMETA}atcC14FastTrackNrtDataObject',
-            'nrt': f'{CPMETA}atcC14NrtDataObject'},
+            f'{CPMETA}atcC14L2DataObject': 'L2',
+            f'{CPMETA}atcC14FastTrackNrtDataObject': 'fasttrack',
+            f'{CPMETA}atcC14NrtDataObject': 'nrt'},
+        # None of its specifications is shared with another tracer.
+        file_name_token='14c',
         sampling=INTEGRATED,
         first_dataset_id=6000,
         conversion_factor=1.0,
@@ -299,3 +340,33 @@ TRACERS: dict[str, Tracer] = {
             'WeightedStdErr': Sentinel(-9.99),
             'NbPoints': COMMON_SENTINELS['NbPoints']}),
 }
+
+# Radiocarbon in CO2 measured by the ICOS Central Radiocarbon Laboratory in flask samples, each
+# filled over typically an hour. The same quantity as '14co2', but a separate product: the two
+# sampling methods run side by side at the same stations, often at the same height, so merging
+# them by data type would interleave two different series.
+# The flask specifications hold every flask species; the file names single out 14C. Their files
+# give the start and end of each sample rather than calendar columns, name the value column in
+# lower case, and provide an InstrumentId but no QualityId. 'MeasUnc', the uncertainty of the AMS
+# measurement, stands where '14co2' has 'WeightedStdErr': unlike the combined uncertainty
+# 'CombUnc', it is only missing where the value is, and its sentinel is that of 'WeightedStdErr'
+# rather than the value's. Generic flask data is level-1 data from non-ICOS stations,
+# quality controlled like FastTrack data ('O' flags), hence treated as FastTrack.
+TRACERS['14co2-flask'] = replace(
+    TRACERS['14co2'],
+    key='14co2-flask',
+    value_column='14c',
+    std_column='MeasUnc',
+    specs={
+        FLASK_L2_SPEC: 'L2',
+        FLASK_FASTTRACK_SPEC: 'fasttrack',
+        GENERIC_FLASK_SPEC: 'fasttrack',
+        FLASK_NRT_SPEC: 'nrt'},
+    file_name_token='14c',
+    sampling=FLASK,
+    first_dataset_id=7000,
+    metadata_quantity='Delta-14C of atmospheric CO2 in flask samples',
+    sentinels={
+        '14c': Sentinel(-999.99, negatives_are_valid=True),
+        'MeasUnc': Sentinel(-9.99),
+        'NbPoints': COMMON_SENTINELS['NbPoints']})

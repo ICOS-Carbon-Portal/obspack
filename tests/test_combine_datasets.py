@@ -53,7 +53,12 @@ class StubDobj:
 
     @property
     def specification(self):
-        return SimpleNamespace(self=SimpleNamespace(uri=self.tracer.specs[self.data_type]))
+        return SimpleNamespace(self=SimpleNamespace(uri=spec_of(self.tracer, self.data_type)))
+
+
+def spec_of(tracer: Tracer, data_type: str) -> str:
+    """The first specification providing `data_type` for `tracer`."""
+    return next(spec for spec, spec_data_type in tracer.specs.items() if spec_data_type == data_type)
 
 
 def normalised_frame(first: datetime, n_hours: int, data_type: str) -> pd.DataFrame:
@@ -364,12 +369,12 @@ def test_load_datasets_times_integrated_samples_by_their_integration_time(stub_g
 def test_load_datasets_ignores_data_types_a_tracer_does_not_provide(stub_get_dataset):
     """Radon has no historic data, so that specification never matches one of its objects."""
     tracer = TRACERS['rn']
-    assert 'historic' not in tracer.specs
+    assert 'historic' not in tracer.specs.values()
 
     historic_only = SimpleNamespace(
         hash='hist',
         specification=SimpleNamespace(
-            self=SimpleNamespace(uri=TRACERS['co2'].specs['historic'])))
+            self=SimpleNamespace(uri=spec_of(TRACERS['co2'], 'historic'))))
 
     assert load_datasets([historic_only], tracer, True, 'unused', True) == []
 
@@ -383,7 +388,7 @@ def test_load_datasets_accepts_the_fasttrack_specification_radon_shares_with_the
     name; `load_datasets` only ever matches on the specification URI.
     """
     tracer = TRACERS['rn']
-    assert tracer.specs['fasttrack'] == TRACERS['co2'].specs['fasttrack']
+    assert spec_of(tracer, 'fasttrack') == spec_of(TRACERS['co2'], 'fasttrack')
     stub_get_dataset['ft'] = raw_frame(
         utc(2026, 4), 3, 'O', value_column=tracer.value_column, std_column=tracer.std_column)
 
@@ -391,6 +396,81 @@ def test_load_datasets_accepts_the_fasttrack_specification_radon_shares_with_the
         [StubDobj('ft', 'fasttrack', tracer=tracer)], tracer, False, 'unused', True)
 
     assert [loaded_dataset.data_type for loaded_dataset in result] == ['fasttrack']
+
+
+FLASK = TRACERS['14co2-flask']
+
+
+def flask_frame(flags: str = 'OO') -> pd.DataFrame:
+    """A flask file as `get_dataset` returns it: start and end times, no calendar columns."""
+    return pd.DataFrame({
+        'SamplingStart': ['2024-01-19T11:59:59Z', '2024-01-21T12:00:03Z'][:len(flags)],
+        'SamplingEnd': ['2024-01-19T13:00:01Z', '2024-01-21T13:00:04Z'][:len(flags)],
+        '14c': [-17.97, -13.12][:len(flags)],
+        'MeasUnc': [1.06, 1.07][:len(flags)],
+        'CombUnc': [1.54, -999.99][:len(flags)],
+        'NbPoints': [1] * len(flags),
+        'Flag': list(flags),
+        'InstrumentId': [1480] * len(flags),
+    })
+
+
+def test_load_datasets_times_flask_samples_by_their_start_and_end(stub_get_dataset):
+    stub_get_dataset['l2'] = flask_frame()
+
+    result = load_datasets([StubDobj('l2', 'L2', tracer=FLASK)], FLASK, False, 'unused', True)
+
+    data = result[0].data
+    assert data['Datetime'].iloc[0] == pd.Timestamp('2024-01-19T11:59:59Z')
+    assert data['Duration'].tolist() == [pd.Timedelta(seconds=3602), pd.Timedelta(seconds=3601)]
+    assert data['Meas'].tolist() == [-17.97, -13.12]
+    assert data['Stdev'].tolist() == [1.06, 1.07]
+    # Flask files have no decimal date; one is derived from the start, for the figures.
+    assert data['JulDate'].iloc[0] == pytest.approx(2024 + (18.5 * 86400 - 1) / (366 * 86400))
+
+
+def test_generic_flask_data_is_loaded_as_fasttrack_data(stub_get_dataset):
+    """Two specifications provide the flask FastTrack data type."""
+    generic = 'http://meta.icos-cp.eu/resources/cpmeta/genFlaskFastTrackDataObject'
+    assert FLASK.specs[generic] == 'fasttrack'
+    stub_get_dataset['bik'] = flask_frame()
+    dobj = SimpleNamespace(
+        hash='bik', fileName='bik.zip',
+        specification=SimpleNamespace(self=SimpleNamespace(uri=generic)))
+
+    result = load_datasets([dobj], FLASK, True, 'unused', True)
+
+    assert [loaded_dataset.data_type for loaded_dataset in result] == ['fasttrack']
+    assert result[0].data['Level'].unique().tolist() == [DATA_LEVEL_PER_TYPE['fasttrack']]
+
+
+@pytest.mark.parametrize(
+    ('tracer_key', 'spec', 'file_name', 'kept'),
+    [('14co2-flask', 'atcFlaskDataObject', 'ICOS_ATC_L2_L2-2026.1_HPB_131.0_1480_FLASK_14C.zip', True),
+     ('14co2-flask', 'atcFlaskFastTrackDataObject',
+      'ICOS_ATC_L1_FAST_TRACK_L1-FastTrack-2026.3_HPB_131.0_1480_14C.zip', True),
+     ('14co2-flask', 'genFlaskFastTrackDataObject',
+      'BIK_2023-12-17T12_30_02_2026-04-29T13_00_00_300.0_1480_L1_D_14c.zip', True),
+     ('14co2-flask', 'atcFlaskDataObject', 'ICOS_ATC_L2_L2-2026.1_HPB_131.0_CTS_FLASK_CO2.zip', False),
+     ('14co2-flask', 'atcFlaskDataObject',
+      'ICOS_ATC_L2_L2-2026.1_HPB_131.0_1668_FLASK_DELTA13C_CO2.zip', False),
+     ('rn', 'atcGHGFastTrackNRTDataObject',
+      'ICOS_ATC_L1_FAST_TRACK_L1-FastTrack-2026.3_WAO_10.0_CTS_RN.zip', True),
+     ('rn', 'atcGHGFastTrackNRTDataObject',
+      'ICOS_ATC_L1_FAST_TRACK_L1-FastTrack-2026.3_WAO_10.0_CTS_CO2.zip', False),
+     # A specification of the tracer's own is never filtered by file name.
+     ('14co2', 'atcC14L2DataObject', 'ICOS_ATC_L2_L2-2026.1_HPB_131.0_779_14C.zip', True)])
+def test_objects_of_a_shared_specification_are_told_apart_by_file_name(
+        monkeypatch, tracer_key, spec, file_name, kept):
+    uri = f'http://meta.icos-cp.eu/resources/cpmeta/{spec}'
+    dobj_lite = SimpleNamespace(uri='dobj', sampling_height=131.0, datatype_uri=uri, filename=file_name)
+    monkeypatch.setattr(mdp, 'meta', SimpleNamespace(
+        list_data_objects=lambda **kwargs: [dobj_lite], get_dobj_meta=lambda dobj: dobj))
+    station = SimpleNamespace(id=STATION, uri='station')
+
+    result = mdp.dobjs_from_station_by_sampling_height(station, TRACERS[tracer_key])
+
+    assert (result == {131.0: [dobj_lite]}) == kept
 
 
 # --------------------------------------------------------------------------------------------

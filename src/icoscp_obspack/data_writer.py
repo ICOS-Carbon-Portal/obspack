@@ -370,7 +370,7 @@ class DataWriter:
                 ' this dataset please use all alternatively named datasets that appear in this ObsPack'
                 ' product and the corresponding release of other ObsPacks if applicable.'),
             'dataset_alternative_names_comment': '',
-            'dataset_parameter': self.config.tracer.key,
+            'dataset_parameter': self.config.tracer.parameter,
             'dataset_project': self.project,
             'dataset_platform': 'fixed',
             'dataset_map': (
@@ -655,7 +655,7 @@ class DataWriter:
         # Only the data types the tracer actually provides are listed.
         data_types = _enumerate(
             [DATA_TYPE_DESCRIPTIONS[data_type] for data_type in DATA_TYPE_DESCRIPTIONS
-             if data_type in tracer.specs])
+             if data_type in tracer.specs.values()])
         # Tracers with no calibration scale leave the sentence about it out entirely rather
         # than report an empty scale.
         calibration = (

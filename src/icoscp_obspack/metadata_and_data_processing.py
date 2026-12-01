@@ -38,13 +38,13 @@ from icoscp_obspack.geo_json import (
 from icoscp_obspack.plotting import get_global_average, ghg_filter_ts, plot_timeseries_station
 from icoscp_obspack.tracers import (
     DATA_LEVEL_PER_TYPE,
-    FASTTRACK_SPEC,
     GOOD_FLAGS_PER_TYPE,
     SENTINEL_VALUE_FLAG,
+    SHARED_SPECS,
     Sampling,
     Tracer,
 )
-from icoscp_obspack.utils import timeit
+from icoscp_obspack.utils import timeit, year_fraction
 
 # Everything specific to a tracer comes from its descriptor (see tracers.py). Adding support for
 # a tracer is done by adding a descriptor there; nothing in this module branches on the tracer's
@@ -101,7 +101,8 @@ deprecated_dobjs_to_use: dict[str, dict[str, dict[float, list[str]]]] = {
     'n2o': {},
     'co': {},
     'rn': {},
-    '14co2': {}
+    '14co2': {},
+    '14co2-flask': {}
 }
 #replace_sampling_height: dict[str, dict[float, float]] = {
 #    'HUN': {48: 50}
@@ -335,7 +336,7 @@ def main():
             platform = 'tower' if n_heights > 1 else 'surface'
             project = f'{platform}-{c.tracer.sampling.project}'
             filename = '_'.join([
-                c.tracer.key, station_id.lower(), project, str(station_extra_info.lab_id),
+                c.tracer.parameter, station_id.lower(), project, str(station_extra_info.lab_id),
                 f'{int(sampling_height)}magl'])
 
             if c.do_png:
@@ -423,7 +424,7 @@ def extract_station_extra_info(
 def dobjs_from_station_by_sampling_height(
         station: StationLite, tracer: Tracer) -> dict[float, list[DataObject]]:
     dobjs_per_sampling_height: dict[float, list[DataObject]] = {}
-    specs = list(tracer.specs.values())
+    specs = list(tracer.specs)
     dobjs_lite = meta.list_data_objects(datatype=specs, station=station, limit=n_max_dobj)
     if len(dobjs_lite) == n_max_dobj:
         print(
@@ -436,13 +437,12 @@ def dobjs_from_station_by_sampling_height(
                 f'Skipping data object {dobj_lite.uri} at station {station.uri} because sampling '
                 ' height is missing.')
             continue
-        # Several tracers share one FastTrack specification, which therefore does not say which
-        # tracer a given object is about; its file name does. Tracers with a FastTrack
-        # specification of their own, or none at all, need no such disambiguation.
+        # Some specifications are shared by several tracers and therefore do not say which tracer
+        # a given object is about; its file name does. Objects of a specification of the
+        # tracer's own need no such disambiguation.
         elif (
-            tracer.specs.get('fasttrack') == FASTTRACK_SPEC
-            and dobj_lite.datatype_uri == FASTTRACK_SPEC
-            and dobj_lite.filename.split('.')[-2].split('_')[-1].lower() != tracer.key):
+            dobj_lite.datatype_uri in SHARED_SPECS
+            and dobj_lite.filename.split('.')[-2].split('_')[-1].lower() != tracer.file_name_token):
             continue
         else:
             sampling_height = dobj_lite.sampling_height
@@ -553,33 +553,47 @@ def load_datasets(
         'Duration', the length of that interval.
     """
 
+    loaded_datasets: list[LoadedDataset] = []
+    for dobj in dobjs:
+        data_type = tracer.specs.get(dobj.specification.self.uri)
+        if data_type is None:
+            continue
+        dataset: pd.DataFrame = get_dataset(dobj, zip_dir, use_cached_datafiles)
+        # Before the flag filtering, which relies on the flags this corrects.
+        dataset = mask_sentinels(dataset, tracer, GOOD_FLAGS_PER_TYPE[data_type], dobj.fileName)
+        dataset = dataset.rename(
+            {'DecimalDate': 'JulDate', tracer.value_column: 'Meas', tracer.std_column: 'Stdev'},
+            axis=1)
+        dataset['Datetime'] = sampling_starts(dataset, tracer.sampling)
+        dataset['Duration'] = sampling_intervals(dataset, tracer.sampling)
+        # Files that give no decimal date, such as the flask files, get one from the start.
+        if 'JulDate' not in dataset.columns:
+            dataset['JulDate'] = dataset['Datetime'].map(year_fraction)
+        dataset['Level'] = DATA_LEVEL_PER_TYPE[data_type]
+        if use_flags:
+            dataset = dataset[dataset['Flag'].isin(GOOD_FLAGS_PER_TYPE[data_type])]
+        loaded_datasets.append(LoadedDataset(dobj=dobj, data_type=data_type, data=dataset))
+    return loaded_datasets
+
+def sampling_starts(dataset: pd.DataFrame, sampling: Sampling) -> pd.Series:
+    """The start of the time interval covered by each row of a source dataset, in UTC."""
+    if sampling.start_column is not None:
+        return pd.to_datetime(dataset[sampling.start_column], utc=True)
+
     def get_datetime(s: pd.Series) -> datetime:
         return datetime(s['Year'], s['Month'], s['Day'], s['Hour'], s['Minute'], tzinfo=timezone.utc)
 
-    loaded_datasets: list[LoadedDataset] = []
-    for dobj in dobjs:
-        for data_type, spec in tracer.specs.items():
-            if dobj.specification.self.uri == spec:
-                dataset: pd.DataFrame = get_dataset(dobj, zip_dir, use_cached_datafiles)
-                # Before the flag filtering, which relies on the flags this corrects.
-                dataset = mask_sentinels(
-                    dataset, tracer, GOOD_FLAGS_PER_TYPE[data_type], dobj.fileName)
-                dataset = dataset.rename(
-                    {'DecimalDate': 'JulDate', tracer.value_column: 'Meas',
-                     tracer.std_column: 'Stdev'}, axis=1)
-                dataset['Datetime'] = dataset.apply(get_datetime, axis=1)
-                dataset['Duration'] = sampling_intervals(dataset, tracer.sampling)
-                dataset['Level'] = DATA_LEVEL_PER_TYPE[data_type]
-                if use_flags:
-                    dataset = dataset[dataset['Flag'].isin(GOOD_FLAGS_PER_TYPE[data_type])]
-                loaded_datasets.append(LoadedDataset(dobj=dobj, data_type=data_type, data=dataset))
-    return loaded_datasets
+    return dataset.apply(get_datetime, axis=1)
 
 def sampling_intervals(dataset: pd.DataFrame, sampling: Sampling) -> pd.Series:
     """The length of the time interval covered by each row of a source dataset."""
     if sampling.fixed_interval is not None:
         return pd.Series(pd.Timedelta(sampling.fixed_interval), index=dataset.index)
-    return pd.to_timedelta(dataset[sampling.interval_in_days_column], unit='D')
+    if sampling.interval_in_days_column is not None:
+        return pd.to_timedelta(dataset[sampling.interval_in_days_column], unit='D')
+    return (
+        pd.to_datetime(dataset[sampling.end_column], utc=True)
+        - pd.to_datetime(dataset[sampling.start_column], utc=True))
 
 def combine_datasets(
         loaded_datasets: list[LoadedDataset], station_id: str, sampling_height: float,
