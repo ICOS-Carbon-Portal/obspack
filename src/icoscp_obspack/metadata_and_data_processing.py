@@ -559,6 +559,8 @@ def load_datasets(
         if data_type is None:
             continue
         dataset: pd.DataFrame = get_dataset(dobj, zip_dir, use_cached_datafiles)
+        report_unaccounted_columns(dataset, tracer, dobj.fileName)
+        dataset = columns_from_header(dataset, tracer, dobj.fileName)
         # Before the flag filtering, which relies on the flags this corrects.
         dataset = mask_sentinels(dataset, tracer, GOOD_FLAGS_PER_TYPE[data_type], dobj.fileName)
         dataset = dataset.rename(
@@ -574,6 +576,46 @@ def load_datasets(
             dataset = dataset[dataset['Flag'].isin(GOOD_FLAGS_PER_TYPE[data_type])]
         loaded_datasets.append(LoadedDataset(dobj=dobj, data_type=data_type, data=dataset))
     return loaded_datasets
+
+def report_unaccounted_columns(dataset: pd.DataFrame, tracer: Tracer, source: str) -> None:
+    """
+    Warn about the source columns that `tracer` does not account for, and about the columns it
+    leaves out for being empty that are not. Either way, the product may be missing something.
+    """
+    known_columns = tracer.known_columns()
+    unaccounted = [column for column in dataset.columns if column not in known_columns]
+    if unaccounted:
+        print(
+            f'Warning: {source}: column(s) {", ".join(unaccounted)} are unknown for tracer'
+            f' {tracer.key} and are left out of the product.')
+    filled = [
+        column for column in tracer.empty_columns
+        if column in dataset.columns and dataset[column].notna().any()]
+    if filled:
+        print(
+            f'Warning: {source}: column(s) {", ".join(sorted(filled))} hold values, but are left'
+            f' out of the product of tracer {tracer.key} for being empty in every file so far.')
+
+
+def columns_from_header(dataset: pd.DataFrame, tracer: Tracer, source: str) -> pd.DataFrame:
+    """
+    Add the columns of `tracer.header_columns` that the dataset lacks, from its header.
+
+    A column is set only when the header gives exactly one value for it, however many times;
+    otherwise it is left out, which writes it as missing, and a warning is printed.
+    """
+    for column, pattern in tracer.header_columns.items():
+        if column in dataset.columns:
+            continue
+        values = {
+            value for line in dataset.attrs.get('header', []) for value in re.findall(pattern, line)}
+        if len(values) != 1:
+            print(
+                f'Warning: {source}: no column {column}, and {len(values)} value(s) for it in the'
+                f' header instead of one; written as missing.')
+            continue
+        dataset = dataset.assign(**{column: int(values.pop())})
+    return dataset
 
 def sampling_starts(dataset: pd.DataFrame, sampling: Sampling) -> pd.Series:
     """The start of the time interval covered by each row of a source dataset, in UTC."""
@@ -851,11 +893,16 @@ def _read_data_from_csv_without_headers(
     :return:
         A pandas DataFrame with the data from the CSV file.
     """
+    header: list[str] = []
     line = b"#"
     while line not in {b"#\n", b"#\r\n", b""}:
         line = buffer.readline()
+        header.append(line.decode('utf-8', errors='replace').rstrip('\r\n'))
     columns = buffer.readline().decode('utf-8').strip('#\n').split(';')
-    return pd.read_table(buffer, delimiter=';', names=columns, dtype=dtype)
+    dataset = pd.read_table(buffer, delimiter=';', names=columns, dtype=dtype)
+    # Kept for the columns some files only give in their header; see `columns_from_header`.
+    dataset.attrs['header'] = header
+    return dataset
 
 def _prompt_for_timezone(station_id: str) -> float:
     """

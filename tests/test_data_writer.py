@@ -4,11 +4,17 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 # Related third party imports.
+import numpy as np
 import pandas as pd
 import pytest
 
 # Local application/library specific imports.
-from icoscp_obspack.data_writer import DataWriter, without_ncdump_type_suffixes
+from icoscp_obspack.data_writer import (
+    INT_FILL_VALUE,
+    OPTIONAL_VARIABLES,
+    DataWriter,
+    without_ncdump_type_suffixes,
+)
 from icoscp_obspack.tracers import INTEGRATED, TRACERS, Sampling
 
 
@@ -92,6 +98,73 @@ def test_only_a_fixed_interval_is_reported_as_the_data_frequency():
 def test_radiocarbon_is_not_described_as_hourly_in_situ_data():
     assert TRACERS['14co2'].sampling == INTEGRATED
     assert TRACERS['14co2'].sampling.project == 'integrated'
+
+
+# --------------------------------------------------------------------------------------------
+# Optional variables
+# --------------------------------------------------------------------------------------------
+
+def writer_with(tracer_key: str, **columns: list) -> DataWriter:
+    """A writer over as many rows as `columns` holds, each an hour long."""
+    n_rows = len(next(iter(columns.values())))
+    data_writer = writer(
+        tracer_key, [f'2020-01-01T{hour:02d}:00Z' for hour in range(n_rows)],
+        [timedelta(hours=1)] * n_rows)
+    data_writer.data = data_writer.data.assign(**columns)
+    return data_writer
+
+
+def test_greenhouse_gases_keep_their_variables():
+    assert writer('co2', [], [])._optional_variables() == [
+        'quality_id', 'instrument', 'icos_LTR', 'icos_SMR', 'icos_STTB']
+
+
+@pytest.mark.parametrize(('tracer_key', 'expected'), [
+    ('rn', ['quality_id', 'instrument', 'icos_BackgroundId']),
+    ('14co2', ['instrument', 'icos_AnalyticalStdev']),
+    ('14co2-flask', [
+        'instrument', 'event_number', 'air_sample_container_id', 'icos_SamplerId', 'icos_EstRep',
+        'icos_ScalLink', 'icos_CombUnc'])])
+def test_a_tracer_only_writes_the_variables_of_its_columns(tracer_key, expected):
+    variables = writer_with(tracer_key, Flag=['O'])._calculate_variables()
+
+    assert writer(tracer_key, [], [])._optional_variables() == expected
+    assert set(OPTIONAL_VARIABLES) & set(variables) == set(expected)
+
+
+def test_flask_identifiers_are_written_as_strings():
+    variables = writer_with(
+        '14co2-flask', FlaskSamplingId=[16157], FlaskId=['F04555'], SamplerId=[737],
+        CombUnc=[1.54])._calculate_variables()
+
+    assert variables['event_number'].tolist() == ['16157']
+    assert variables['air_sample_container_id'].tolist() == ['F04555']
+    assert variables['icos_SamplerId'].tolist() == [737]
+    assert variables['icos_CombUnc'].tolist() == [1.54]
+
+
+def test_rows_of_a_data_type_without_the_column_are_missing():
+    """Concatenating data types where only some have a column leaves NaN in the others."""
+    variables = writer_with(
+        'co2', InstrumentId=[1513.0, np.nan], LTR=[0.007, np.nan])._calculate_variables()
+
+    assert variables['instrument'].tolist() == [1513, INT_FILL_VALUE]
+    assert np.isnan(variables['icos_LTR'][1])
+
+
+def test_a_column_missing_from_every_row_is_written_as_missing():
+    variables = writer_with('14co2-flask', Flag=['O'])._calculate_variables()
+
+    assert variables['instrument'].tolist() == [INT_FILL_VALUE]
+    assert variables['event_number'].tolist() == ['']
+    assert np.isnan(variables['icos_EstRep'][0])
+
+
+def test_only_variables_that_may_be_negative_escape_clipping():
+    data_writer = writer('co2', [], [])
+
+    assert np.isnan(data_writer._convert_measurement('icos_LTR', [-1.0])[0])
+    assert data_writer._convert_measurement('icos_STTB', [-1.0])[0] == pytest.approx(-1e-6)
 
 
 @pytest.mark.parametrize(
