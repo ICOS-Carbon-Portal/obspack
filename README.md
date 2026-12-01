@@ -141,7 +141,8 @@ in such cases, for example using the variables `tracers_to_skip`,
 
 #### Yaml configuration
 - **tracer**: which tracer the current run concerns ('co2', 'ch4', 'n2o',
-  'co', 'rn' (radon-222) and '14co2' (radiocarbon in CO2) are supported).
+  'co', 'rn' (radon-222), '14co2' (radiocarbon in CO2 from integrated samples)
+  and '14co2-flask' (radiocarbon in CO2 from flask samples) are supported).
   Everything that is specific to one of them — the specifications of the data
   objects to collect, the names of the columns holding the measurement and its
   standard deviation, the units and wording used in the netCDF files, the unit

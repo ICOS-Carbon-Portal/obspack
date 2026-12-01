@@ -68,6 +68,21 @@ def test_integrated_samples_are_reported_at_the_middle_of_their_own_interval():
     assert variables['time_components'][1] == [2020, 1, 21, 12, 0, 0]
 
 
+def test_flask_samples_keep_the_seconds_of_their_middle():
+    variables = writer(
+        '14co2-flask', ['2024-01-21T12:00:03Z'], [timedelta(seconds=3601)])._calculate_variables()
+
+    assert variables['time_interval'].tolist() == [3601]
+    assert variables['datetime'] == ['2024-01-21T12:30:03Z']    # rounded down from 12:30:03.5
+    assert variables['time_components'] == [[2024, 1, 21, 12, 30, 3]]
+
+
+def test_both_radiocarbon_tracers_report_the_same_parameter():
+    assert TRACERS['14co2'].parameter == TRACERS['14co2-flask'].parameter == '14co2'
+    assert TRACERS['14co2-flask'].sampling.project == 'flask'
+    assert writer('14co2-flask', [], [])._data_frequency_attributes() == {}
+
+
 def test_only_a_fixed_interval_is_reported_as_the_data_frequency():
     assert writer('co2', [], [])._data_frequency_attributes() == {
         'dataset_data_frequency': 1.0, 'dataset_data_frequency_unit': 'hour'}
@@ -80,8 +95,10 @@ def test_radiocarbon_is_not_described_as_hourly_in_situ_data():
 
 
 @pytest.mark.parametrize(
-    ('fixed_interval', 'interval_in_days_column'),
-    [(None, None), (timedelta(hours=1), 'IntegrationTime')])
-def test_a_sampling_has_exactly_one_way_of_timing_its_rows(fixed_interval, interval_in_days_column):
+    'timing',
+    [{}, {'fixed_interval': timedelta(hours=1), 'interval_in_days_column': 'IntegrationTime'},
+     {'fixed_interval': timedelta(hours=1), 'start_column': 'Start', 'end_column': 'End'},
+     {'start_column': 'Start'}, {'end_column': 'End'}])
+def test_a_sampling_has_exactly_one_way_of_timing_its_rows(timing):
     with pytest.raises(ValueError):
-        Sampling('insitu', 'all data', fixed_interval, interval_in_days_column)
+        Sampling('insitu', 'all data', **timing)

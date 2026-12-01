@@ -40,7 +40,8 @@ def extract_temporal_components(date_and_time: pd.Timestamp, offset_in_sec: int 
     date_and_time_with_offset = date_and_time + timedelta(seconds=offset_in_sec)
     return [
         date_and_time_with_offset.year, date_and_time_with_offset.month, date_and_time_with_offset.day,
-        date_and_time_with_offset.hour, date_and_time_with_offset.minute, 0]
+        date_and_time_with_offset.hour, date_and_time_with_offset.minute,
+        date_and_time_with_offset.second]
 
 def t2dt(timepoint: float) -> datetime:
     """Convert a fractional year timestamp to a datetime object."""
