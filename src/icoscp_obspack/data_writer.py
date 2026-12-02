@@ -727,6 +727,7 @@ class DataWriter:
                 val = cleaned_line[index_of_separator + 3:]
                 # ncdump quotes text values and leaves numbers bare.
                 val = val.strip('"') if val.startswith('"') else without_ncdump_type_suffixes(val)
+                val = as_written_to_txt(key, val)
                 if key.startswith(':'):
                     header_filtered.append(TXT_HEADER_SEPARATOR.join([f'# {key[1:]}', val]))
                 elif key.startswith('string :'):
@@ -829,6 +830,17 @@ def without_ncdump_type_suffixes(value: str) -> str:
     ncdump value, possibly a comma-separated list of them.
     """
     return ', '.join(NCDUMP_TYPE_SUFFIX.sub('', number) for number in value.split(', '))
+
+
+def as_written_to_txt(attribute: str, value: str) -> str:
+    """
+    The value of a netCDF variable attribute as the .txt header reports it. The header describes
+    the .txt file, so a NaN `_FillValue` is reported as `TXT_FLOAT_FILL_VALUE`, which is what the
+    .txt file holds in place of NaN. `attribute` is the ncdump key, as in 'value:_FillValue'.
+    """
+    if attribute.endswith(':_FillValue') and value == 'NaN':
+        return TXT_FLOAT_FILL_VALUE
+    return value
 
 
 def _enumerate(items: list[str]) -> str:

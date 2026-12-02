@@ -12,7 +12,9 @@ import pytest
 from icoscp_obspack.data_writer import (
     INT_FILL_VALUE,
     OPTIONAL_VARIABLES,
+    TXT_FLOAT_FILL_VALUE,
     DataWriter,
+    as_written_to_txt,
     without_ncdump_type_suffixes,
 )
 from icoscp_obspack.tracers import INTEGRATED, TRACERS, Sampling
@@ -30,6 +32,18 @@ def test_ncdump_type_suffixes_are_removed(ncdump_value, expected):
 @pytest.mark.parametrize('ncdump_value', ['-9', '934.', '-1.e+34', '2015.67129'])
 def test_numbers_without_a_suffix_are_left_alone(ncdump_value):
     assert without_ncdump_type_suffixes(ncdump_value) == ncdump_value
+
+
+def test_the_txt_header_reports_the_fill_value_the_txt_holds():
+    assert as_written_to_txt('value:_FillValue', 'NaN') == TXT_FLOAT_FILL_VALUE
+    assert as_written_to_txt('icos_LTR:_FillValue', 'NaN') == TXT_FLOAT_FILL_VALUE
+
+
+@pytest.mark.parametrize(('attribute', 'value'), [
+    ('nvalue:_FillValue', '-9'), ('qc_flag:_FillValue', '-'), ('value:units', 'NaN'),
+    ('value:comment', 'NaN marks a missing value')])
+def test_other_attributes_are_reported_as_they_are(attribute, value):
+    assert as_written_to_txt(attribute, value) == value
 
 
 # --------------------------------------------------------------------------------------------
