@@ -163,7 +163,8 @@ in such cases, for example using the variables `tracers_to_skip`,
 - **output**: directory of the application's outputs (defaults to
   `output/{tracer}`, relative to the working directory, i.e. `src/output/{tracer}`;
   `config.yml` sets it to `../output/{tracer}`, which has to be edited together with
-  **tracer**)
+  **tracer**). Everything the application prints while it runs is also written to
+  `{output}/log_{tracer}_{start time}.txt`, a new file for every run
 - **obspack_product_description**: short description of the ObsPack product,
   which will be used in the comment provided for each individual ObsPack dataset
   and should fit in `It is part of {obspack_product_description} and is intended

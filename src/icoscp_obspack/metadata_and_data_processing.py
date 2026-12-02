@@ -44,7 +44,7 @@ from icoscp_obspack.tracers import (
     Sampling,
     Tracer,
 )
-from icoscp_obspack.utils import timeit, year_fraction
+from icoscp_obspack.utils import output_logged_to, timeit, year_fraction
 
 # Everything specific to a tracer comes from its descriptor (see tracers.py). Adding support for
 # a tracer is done by adding a descriptor there; nothing in this module branches on the tracer's
@@ -127,6 +127,15 @@ def main():
     # The tracer is validated by Config, which also resolves the application's paths.
     c = Config()
     c.create_output_directories()
+    # One log per run, so that a second run does not overwrite the log of the first.
+    started = datetime.now(tz=timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    log_path = Path(c.output, f'log_{c.tracer.key}_{started}.txt')
+    with output_logged_to(log_path):
+        print(f'Writing this output to {log_path.resolve()} as well.')
+        run(c)
+
+
+def run(c: Config):
     print(
         f'Running ObsPack application for tracer "{c.tracer.key}"...'
         f'\nObsPack product name: {create_obspack_release_name(c)}'
