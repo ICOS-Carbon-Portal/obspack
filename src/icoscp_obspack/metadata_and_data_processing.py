@@ -703,12 +703,10 @@ def combine_datasets(
         loaded_dataset.dobj for loaded_dataset in loaded_datasets
         if loaded_dataset.dobj.hash in hashsums_of_all_used_dobjs]
 
-    full_dataset = merge_by_priority(data_per_type, station_id, sampling_height)
+    full_dataset = merge_by_priority(data_per_type)
     return full_dataset.set_index('Datetime'), used_dobjs
 
-def merge_by_priority(
-        data_per_type: dict[str, pd.DataFrame], station_id: str, sampling_height: float
-        ) -> pd.DataFrame:
+def merge_by_priority(data_per_type: dict[str, pd.DataFrame]) -> pd.DataFrame:
     """
     Combine the datasets of the different data types into a single chronological one.
 
@@ -730,8 +728,6 @@ def merge_by_priority(
     Every dataset is assumed to be sorted by time, which the source files are.
     :param `data_per_type`:
         One dataset per data type, as collected by `combine_datasets`.
-    :param `station_id`, `sampling_height`:
-        Only used to report overlaps between data types.
     :return:
         A pandas DataFrame combining the datasets, or an empty one if there is no data at all.
     """
@@ -749,19 +745,24 @@ def merge_by_priority(
             f'  {data_type} contributed {len(dataset)} row(s) for'
             f' {dataset["Datetime"].iloc[0]} - {dataset["Datetime"].iloc[-1]}.')
 
-    def report_overlap(data_type: str, rows_to_keep: pd.Series) -> None:
-        """Report the rows a data type loses to a data type of a higher priority."""
-        if not rows_to_keep.all():
+    def report_overlap(data_type: str, dataset: pd.DataFrame, rows_to_keep: pd.Series) -> None:
+        """
+        Report the rows a data type loses to the data already included. This is expected: the
+        historic ObsPack Europe objects repeat the level-2 period, and the NRT object starts where
+        level 2 ends, so it repeats the period FastTrack covers.
+        """
+        left_out = dataset.loc[~rows_to_keep, 'Datetime']
+        if not left_out.empty:
             print(
-                f'Overlap between {data_type} data and data of a higher priority for station'
-                f' {station_id} at sampling height {sampling_height} m.')
+                f'  {data_type} has {len(left_out)} row(s) for {left_out.iloc[0]} - {left_out.iloc[-1]}'
+                f' that are left out, being covered by data of a higher priority.')
 
     historic = data_per_type.get('historic')
     level_2 = data_per_type.get('L2')
     if level_2 is not None and not level_2.empty:
         if historic is not None:
             rows_to_keep = historic['Datetime'] < level_2['Datetime'].iloc[0]
-            report_overlap('historic', rows_to_keep)
+            report_overlap('historic', historic, rows_to_keep)
             add('historic', historic[rows_to_keep])
         add('L2', level_2)
     elif historic is not None:
@@ -773,7 +774,7 @@ def merge_by_priority(
             continue
         if latest_datetime is not None:
             rows_to_keep = dataset['Datetime'] > latest_datetime
-            report_overlap(data_type, rows_to_keep)
+            report_overlap(data_type, dataset, rows_to_keep)
             dataset = dataset[rows_to_keep]
         add(data_type, dataset)
 
