@@ -5,6 +5,7 @@ from urllib.error import HTTPError, URLError
 
 # Related third party imports.
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import seaborn as sns
 from matplotlib.lines import Line2D
@@ -161,6 +162,12 @@ def ghg_filter_ts(
     GrowthRate, Function, Poly, SmoothCurve, Trend, Cycle, Residual,
     Detrended the interpolated sampleInterval
     """
+
+    # Rows whose value is missing are kept in the product (with `use_flags: false`), but a single
+    # NaN turns the whole curve fit into NaN, so the fit only sees the values that exist.
+    time, meas = np.asarray(time, dtype=float), np.asarray(meas, dtype=float)
+    present = ~(np.isnan(time) | np.isnan(meas))
+    time, meas = time[present], meas[present]
 
     gap = 0
     debug = True
