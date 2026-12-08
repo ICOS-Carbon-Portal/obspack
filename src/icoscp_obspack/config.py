@@ -1,6 +1,6 @@
 # Standard library imports.
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
@@ -184,7 +184,7 @@ def create_obspack_release_name(config: Config, dt: datetime | None = None) -> s
         elements.append(config.obspack_product_name)
     elements.append(config.obspack_product_version)
     if dt is None:
-        elements.append(datetime.now(tz=timezone.utc).strftime("%Y%m%d"))
+        elements.append(datetime.now(tz=UTC).strftime("%Y%m%d"))
     else:
         elements.append(dt.strftime("%Y%m%d"))
     return '_'.join(elements)

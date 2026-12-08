@@ -1,5 +1,5 @@
 # Standard library imports.
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -33,7 +33,7 @@ def plot_timeseries_station(
     # This is necessary for the ghg_filter_ts function to work correctly.
     dataset_no_tz = dataset.copy()
     dataset_no_tz.index = dataset_no_tz.index.tz_localize(None)
-    time_before_filtering = datetime.now(tz=timezone.utc)
+    time_before_filtering = datetime.now(tz=UTC)
     # The curve fit interpolates the data at the sampling interval; where that interval varies,
     # the fit works it out from the data (an interval of 0).
     fixed_interval = config.tracer.sampling.fixed_interval
@@ -49,7 +49,7 @@ def plot_timeseries_station(
     _ = timeit(time_before_filtering, f'    Filter timeseries for station {station_id} at sampling height {sampling_height}', config.print_timing_messages)
     station_and_height = f'{station_id} {int(sampling_height)}'
     last_time = year_fraction(latest_measurement_dt) \
-        if latest_measurement_dt is not None else year_fraction(datetime.now(tz=timezone.utc))
+        if latest_measurement_dt is not None else year_fraction(datetime.now(tz=UTC))
     fig = plt.figure(figsize=(15, 8))
     ax = fig.add_axes(rect=(0.125, 0.115, 0.775, 0.775))
     tracer = config.tracer

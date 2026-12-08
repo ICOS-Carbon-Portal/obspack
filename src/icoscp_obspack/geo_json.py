@@ -3,14 +3,14 @@ import json
 import pickle
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias
+from typing import Literal
 
 # Local application/library specific imports.
 from icoscp_obspack.doi import EnhancedJSONEncoder
 
-GeometryType: TypeAlias = Literal['Point']
-GeoFeatureType: TypeAlias = Literal['Feature']
-GeoJsonType: TypeAlias = Literal['FeatureCollection']
+type GeometryType = Literal['Point']
+type GeoFeatureType = Literal['Feature']
+type GeoJsonType = Literal['FeatureCollection']
 
 @dataclass(frozen=True)
 class Geometry:
