@@ -87,8 +87,7 @@ additional_authors: dict[str, list[Author]] = {
 }
 
 # Tracers to skip for some station (to be revised before each ObsPack release).
-tracers_to_skip: dict[str, list[str]] = {
-    'HEL': ['co'], 'HUN': ['n2o'], 'IPR': ['n2o'], 'PAL': ['n2o'], 'UTO': ['n2o'], 'WES': ['co']}
+tracers_to_skip: dict[str, list[str]] = {'HUN': ['n2o'], 'IPR': ['n2o'], 'UTO': ['n2o']}
 
 # Sampling heights to skip for some stations (to be revised before each ObsPack release).
 sampling_heights_to_skip: dict[str, list[float]] = {'BIR': [2.5], 'HUN': [96], 'INE': [3], 'JFJ': [5]}
