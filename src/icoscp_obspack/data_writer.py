@@ -19,6 +19,18 @@ from icoscp_obspack.citation import AuthorWithWeight
 from icoscp_obspack.config import Config
 from icoscp_obspack.utils import extract_temporal_components, get_hash_sum, timeit, year_fraction
 
+# Averaging interval of the input data, advertised to users through the netCDF attribute
+# 'dataset_data_frequency'. Time-averaged values are reported at the midpoint of the interval,
+# hence the half-interval offset applied to the reported time variables.
+DATA_FREQUENCY_IN_HOURS = 1.
+HALF_INTERVAL_IN_SEC = round(DATA_FREQUENCY_IN_HOURS * 3600 / 2)
+
+# Reference point of the 'seconds since 1970-01-01T00:00:00Z' units of the time variables.
+EPOCH = pd.Timestamp('1970-01-01', tz='UTC')
+
+# Hard-coded country codes for stations that are missing one in the ICOS metadata
+COUNTRY_CODE = {'INE': 'CY', 'VTI': 'IE'}
+
 
 @dataclass(frozen=True)
 class StationExtraInfo:
@@ -71,7 +83,7 @@ class DataWriter:
 
     def produce_files(self) -> None:
         """Produce the netCDF and CSV files."""
-        start_time = dt.datetime.now(dt.timezone.utc)
+        start_time = dt.datetime.now(dt.UTC)
         variables = self._calculate_variables()
         time_after_calculating_variables = timeit(start_time, f'    Calculate variables for {self.filename}', self.config.print_timing_messages)
         self._initialize_netcdf()
@@ -304,7 +316,7 @@ class DataWriter:
         attributes: dict[str, Any] = {
             'site_code': self.station.id,
             'site_name': self.station.org.name,
-            'site_country': self.station.countryCode,
+            'site_country': self.station.countryCode or COUNTRY_CODE[self.station.id],
             'site_latitude': self.station.location.lat if self.station.location is not None else np.nan,
             'site_longitude': self.station.location.lon if self.station.location is not None else np.nan,
             'site_elevation': (
@@ -343,7 +355,7 @@ class DataWriter:
                 f'https://meta.icos-cp.eu/station/?station=/resources/stations/AS_{self.station.id}'
                 '&icon=https://static.icos-cp.eu/share/stations/icons/as.png'),
             'dataset_selection': f'all hourly data from {self.height} magl intake',
-            'dataset_selection_tag': f'allvalid-{self.height}magl',
+            'dataset_selection_tag': f'all-{self.height}magl',
             'dataset_comment': (
                 'Please note that some datasets included in past Obspack releases are now provided'
                 ' by the ICOS program. The valid data selection scheme for ICOS datasets may differ'
@@ -352,7 +364,7 @@ class DataWriter:
             'dataset_calibration_scale': self.config.calibration_scale,
             'dataset_start_date': self.data.index[0].isoformat().replace('+00:00', 'Z'),
             'dataset_stop_date': self.data.index[-1].isoformat().replace('+00:00', 'Z'),
-            'dataset_data_frequency': 1.,
+            'dataset_data_frequency': DATA_FREQUENCY_IN_HOURS,
             'dataset_data_frequency_unit': 'hour',
             'dataset_time_window_lst': '0-23',
             'dataset_time_window_utc': '0-23',
@@ -364,7 +376,7 @@ class DataWriter:
                 ' and satellite validation studies. Please report errors and send comments'
                 ' regarding this product to the ObsPack originators. Please read carefully the ObsPack'
                 ' Fair Use statement and cite appropriately. DOI metadata for this product are available'
-                f' at https://search.datacite.org/works/{self.config.doi}.'),
+                f' at https://commons.datacite.org/doi.org/{self.config.doi}.'),
             'dataset_usage_url': f'https://doi.org/{self.config.doi}',
             'dataset_usage_description': (
                 'In addition to this product\'s citation we ask that you please cite the following'
@@ -393,7 +405,7 @@ class DataWriter:
                 ' cycle inverse modeling, model evaluation, and satellite validation studies. Please report'
                 ' errors and send comments regarding this product to the ObsPack originators. Please read'
                 ' carefully the ObsPack Fair Use statement and cite appropriately. DOI metadata for this'
-                f' product are available at https://search.datacite.org/works/{self.config.doi}.'
+                f' product are available at https://commons.datacite.org/doi.org/{self.config.doi}.'
                 ' Please visit http://www.gml.noaa.gov/ccgg/obspack/ for more information.'),
             'obspack_creation_date': self.obspack_creation_date,
             'obspack_warning': (
@@ -435,16 +447,20 @@ class DataWriter:
 
     def _calculate_variables(self) -> dict[str, Any]:
         variables: dict[str, Any] = {}
-        timestamps = self.data.index.astype('int64') // 10**6 # Convert to seconds since epoch
         index: pd.DatetimeIndex = self.data.index
-        index_mid = index + dt.timedelta(seconds=1800)
-        time_before_calculating_temporal_variables = dt.datetime.now(dt.timezone.utc)
+        # Convert to seconds since the epoch. Subtracting a Timestamp and floor-dividing by a
+        # Timedelta is independent of the resolution of the index, unlike `astype('int64')`, which
+        # returns the underlying integers in whatever unit the index happens to carry (that unit
+        # depends on the pandas version and on how the index was built).
+        timestamps = (index - EPOCH) // pd.Timedelta('1s')
+        index_mid = index + dt.timedelta(seconds=HALF_INTERVAL_IN_SEC)
+        time_before_calculating_temporal_variables = dt.datetime.now(dt.UTC)
         variables['start_time'] = timestamps
-        variables['time'] = timestamps + 1800
+        variables['time'] = timestamps + HALF_INTERVAL_IN_SEC
         variables['datetime'] = [t.isoformat().replace('+00:00', 'Z') for t in index_mid]
         variables['time_decimal'] = [year_fraction(t) for t in index_mid]
-        variables['time_components'] = [extract_temporal_components(i, 1800) for i in index]
-        variables['solartime_components'] = [extract_temporal_components(i, 1800 + self.station_extra_info.timezone * 3600) for i in index]
+        variables['time_components'] = [extract_temporal_components(i, HALF_INTERVAL_IN_SEC) for i in index]
+        variables['solartime_components'] = [extract_temporal_components(i, HALF_INTERVAL_IN_SEC + self.station_extra_info.timezone * 3600) for i in index]
         _ = timeit(time_before_calculating_temporal_variables, f'        Calculate time variables for {self.filename}', self.config.print_timing_messages)
         variables['value'] = self.data['Meas'].array
         variables['value_std_dev'] = self.data['Stdev'].array
@@ -472,11 +488,11 @@ class DataWriter:
         return variables
 
     def _fill_netcdf_variables(self, variables: dict[str, Any]):
-        string_dtypes = {'datetime': 'S20', 'obspack_id': 'S200'}
         for variable, values in variables.items():
             if variable in ['datetime', 'obspack_id']:
-                self.netcdf_dataset[variable][:] = netCDF4.stringtochar(
-                    np.array(values, dtype=string_dtypes[variable]))
+                var_shape = self.netcdf_dataset[variable].shape
+                self.netcdf_dataset[variable][:] = \
+                    np.array(values, f"S{var_shape[1]}").view("S1").reshape(var_shape)
             elif variable in ['value', 'value_std_dev', 'icos_LTR', 'icos_SMR', 'icos_STTB']:
                 new_values = values*self.config.conversion_factor
                 if variable != 'icos_STTB':
@@ -486,7 +502,7 @@ class DataWriter:
                 self.netcdf_dataset[variable][:] = values
 
     def _produce_csv_file(self, variables: dict[str, Any]):
-        start_time = dt.datetime.now(dt.timezone.utc)
+        start_time = dt.datetime.now(dt.UTC)
         order_of_variables = [
             'datetime', 'year', 'month', 'day', 'hour', 'minute', 'second',
             'time', 'start_time', 'time_decimal', 'value', 'value_std_dev', 'nvalue',
@@ -596,8 +612,8 @@ class DataWriter:
                 "station": self.station.org.self.uri,
                 "samplingHeight": self.height,
                 "production": {
-                    "creator": "http://meta.icos-cp.eu/resources/organizations/ICOS_RI",
-                    "contributors": self.author_uris,
+                    "creator": self.author_uris[0] if len(self.author_uris) > 0 else "http://meta.icos-cp.eu/resources/organizations/CP",
+                    "contributors": self.author_uris[1:] if len(self.author_uris) > 1 else [],
                     "hostOrganization": "http://meta.icos-cp.eu/resources/organizations/CP",
                     "comment": (
                         f"This data file contains high accuracy European ObsPack observational timeseries"

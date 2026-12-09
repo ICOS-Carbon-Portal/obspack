@@ -2,31 +2,31 @@
 import dataclasses
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Literal, TypeAlias
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 # Local application/library specific imports.
 from icoscp_obspack.citation import AuthorWithWeight
 from icoscp_obspack.config import Config, create_obspack_release_name
 
-Uri: TypeAlias = str
-NameIdentifierSchemeName: TypeAlias = Literal['ORCID', 'ISNI', 'ROR', 'FLUXNET']
-FunderIdentifierType: TypeAlias = Literal['Crossref Funder ID', 'GRID', 'ISNI', 'ROR', 'Other']
-NameType: TypeAlias = Literal['Personal', 'Organizational']
-ContributorType: TypeAlias = Literal[
+type Uri = str
+type NameIdentifierSchemeName = Literal['ORCID', 'ISNI', 'ROR', 'FLUXNET']
+type FunderIdentifierType = Literal['Crossref Funder ID', 'GRID', 'ISNI', 'ROR', 'Other']
+type NameType = Literal['Personal', 'Organizational']
+type ContributorType = Literal[
     'ContactPerson', 'DataCollector', 'DataCurator', 'DataManager', 'Distributor', 'Editor',
     'HostingInstitution', 'Other', 'Producer', 'ProjectLeader', 'ProjectManager', 'ProjectMember',
     'RegistrationAgency', 'RegistrationAuthority', 'RelatedPerson', 'ResearchGroup',
     'RightsHolder', 'Researcher', 'Sponsor', 'Supervisor', 'WorkPackageLeader']
-DateType: TypeAlias = Literal[
+type DateType = Literal[
     'Accepted', 'Available', 'Copyrighted', 'Collected', 'Created', 'Issued', 'Submitted', 'Updated',
     'Valid', 'Other']
-DescriptionType: TypeAlias = Literal[
+type DescriptionType = Literal[
         'Abstract', 'Methods', 'SeriesInformation', 'TableOfContents', 'TechnicalInfo', 'Other']
-DoiPublicationState: TypeAlias = Literal['draft', 'registered', 'findable']
-DoiPublicationEvent: TypeAlias = Literal['publish', 'register', 'hide']
-TitleType: TypeAlias = Literal['AlternativeTitle', 'Subtitle', 'TranslatedTitle', 'Other']
-ResourceTypeGeneral: TypeAlias = Literal[
+type DoiPublicationState = Literal['draft', 'registered', 'findable']
+type DoiPublicationEvent = Literal['publish', 'register', 'hide']
+type TitleType = Literal['AlternativeTitle', 'Subtitle', 'TranslatedTitle', 'Other']
+type ResourceTypeGeneral = Literal[
     'Audiovisual', 'Collection', 'Dataset', 'Event', 'Image', 'InteractiveResource', 'Model',
     'PhysicalObject', 'Service', 'Software', 'Sound', 'Text', 'Workflow', 'Other']
 
@@ -209,7 +209,7 @@ class DoiMeta:
     geoLocations: list[GeoLocation] | None = None
 
 def produce_doi_meta(config: Config, authors: list[AuthorWithWeight], geo_locations: list[GeoLocation]) -> None:
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=UTC)
     obspack_name = create_obspack_release_name(config)
     doi_meta = DoiMeta(
         doi=Doi(prefix=config.doi.split('/')[0], suffix=config.doi.split('/')[1]),

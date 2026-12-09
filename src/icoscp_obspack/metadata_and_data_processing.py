@@ -1,7 +1,7 @@
 # Standard library imports.
 import pickle
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -30,8 +30,6 @@ from icoscp_obspack.geo_json import (
 )
 from icoscp_obspack.plotting import get_global_average, ghg_filter_ts, plot_timeseries_station
 from icoscp_obspack.utils import timeit
-
-c = Config()
 
 fasttrack_spec = 'http://meta.icos-cp.eu/resources/cpmeta/atcGHGFastTrackNRTDataObject'
 specs_per_gas = {
@@ -76,6 +74,23 @@ first_dataset_id = {'co2': 1000, 'ch4': 2000, 'n2o': 3000, 'co': 4000}
 # in the configuration file.
 n_max_dobj = 200
 
+# Additional stations that are not included in ATMO_STATION yet but for which
+# some data has been released by ATC.
+additional_stations: list[StationLite] = [
+    StationLite(
+        uri='http://meta.icos-cp.eu/resources/stations/AS_INE',
+        label='Ineia (INE)', comments=[], id='INE', name='Ineia',
+        type_uri='http://meta.icos-cp.eu/ontologies/cpmeta/AS',
+        country_code='CY', lat=34.9621, lon=32.3777, elevation=660.0, geo_json=None
+    ),
+    StationLite(
+        uri='http://meta.icos-cp.eu/resources/stations/AS_VTI',
+        label='Valentia Island (VTI)', comments=[], id='VTI', name='Valentia Island',
+        type_uri='http://meta.icos-cp.eu/ontologies/cpmeta/AS',
+        country_code='IE', lat=51.908, lon=-10.4032, elevation=25.0, geo_json=None
+    )
+]
+
 # Additional authors for specific stations.
 additional_authors: dict[str, list[Author]] = {
     'HFD': [
@@ -95,13 +110,13 @@ gases_to_skip: dict[str, list[str]] = {
     'HEL': ['co'], 'HUN': ['n2o'], 'IPR': ['n2o'], 'PAL': ['n2o'], 'UTO': ['n2o'], 'WES': ['co']}
 
 # Sampling heights to skip for some stations (to be revised before each ObsPack release).
-sampling_heights_to_skip: dict[str, list[float]] = {'BIR': [2.5], 'HUN': [96], 'JFJ': [5]}
+sampling_heights_to_skip: dict[str, list[float]] = {'BIR': [2.5], 'HUN': [96], 'INE': [3], 'JFJ': [5]}
 
 # Data objects that are deprecated but should be included for some stations and sampling heights
 # (to be revised before each ObsPack release).
 deprecated_dobjs_to_use: dict[str, dict[str, dict[float, list[str]]]] = {
     'co2': {},
-    'ch4': {'HUN': {50: ['https://meta.icos-cp.eu/objects/fbBbk-WthWCXsAyN4UoZaZtY']}},
+    'ch4': {},
     'n2o': {},
     'co': {}
 }
@@ -117,16 +132,24 @@ class SamplingHeightContent:
     citations: list[str]
     hashsums: list[str]
 
+@dataclass(frozen=True)
+class LoadedDataset:
+    """The content of a single data object, tagged with the ICOS data type it belongs to."""
+    dobj: DataObject
+    data_type: str
+    data: pd.DataFrame
+
 def main():
-    if c.gas not in ['co2', 'ch4', 'n2o', 'co']:
-        raise ValueError(f"Invalid gas: {c.gas}.\nPossible values are 'co2', 'ch4', 'n2o', 'co'.")
+    # The gas is validated by Config, which also resolves the application's paths.
+    c = Config()
+    c.create_output_directories()
     print(
         f'Running ObsPack application for gas "{c.gas}"...'
         f'\nObsPack product name: {create_obspack_release_name(c)}'
         f'\nTitle for DOI: {c.title_for_doi}'
         f'\nDescription for DOI: {c.description_for_doi}'
         f'\n\n{"_"*122}\nProcessing metadata and data...')
-    collecting_info_start_time = datetime.now(tz=timezone.utc)
+    collecting_info_start_time = datetime.now(tz=UTC)
     content_from_all_sampling_heights: dict[str, dict[float, SamplingHeightContent]] = {}
     collection_authors: list[Author] = []
     geo_locations: list[GeoLocation] = []
@@ -134,13 +157,14 @@ def main():
     earliest_dt: datetime | None = None
     latest_dt: datetime | None = None
     meta_stations = meta.list_stations(ATMO_STATION)
+    meta_stations.extend(additional_stations)
     n_stations = len(meta_stations)
     for n, station in enumerate(meta_stations):
         print(f'\n\n{"-"*122}\nStation {station.id} ({n+1}/{n_stations})\n{"-"*122}')
         if station.id in gases_to_skip.keys() and c.gas in gases_to_skip[station.id]:
             print(f'Skipping station {station.id} (see dict `gases_to_skip`).')
             continue
-        fetching_station_info_start_time = datetime.now(tz=timezone.utc)
+        fetching_station_info_start_time = datetime.now(tz=UTC)
         station_meta = meta.get_station_meta(station.uri)
         # Filter out stations that are not ATC stations or ICOS stations of level 1 or 2.
         if not isinstance(station_meta.specificInfo, AtcStationSpecifics):
@@ -158,7 +182,7 @@ def main():
         fetching_station_info_end_time = timeit(fetching_station_info_start_time, f'Collect metadata and authors for station {station.id}', c.print_timing_messages)
 
         # Find all relevant data objects for a given station and separate them by sampling height.
-        dobjs_per_sampling_height = dobjs_from_station_by_sampling_height(station)
+        dobjs_per_sampling_height = dobjs_from_station_by_sampling_height(station, c.gas)
         if len(dobjs_per_sampling_height) == 0:
             continue
         _ = timeit(fetching_station_info_end_time, f'Find data objects for station {station.id} and organize them by sampling height', c.print_timing_messages)
@@ -190,11 +214,13 @@ def main():
                 f' Sampling height: {sampling_height} m,'
                 f' Processing {len(dobjs_at_sampling_height)} file(s)')
 
-            fetching_sampling_height_start_time = datetime.now(tz=timezone.utc)
-            # Produce one dataset (pandas.DataFrame) with all datasets from the current station
-            # and sampling height.
-            data_at_sampling_height, used_dobjs_at_sampling_height = combine_data_files(
-                dobjs_at_sampling_height, station.id, sampling_height)
+            fetching_sampling_height_start_time = datetime.now(tz=UTC)
+            # Read the data files, then produce one dataset (pandas.DataFrame) with all datasets
+            # from the current station and sampling height.
+            loaded_datasets = load_datasets(
+                dobjs_at_sampling_height, c.gas, c.useflags, c.zip, c.use_cached_datafiles)
+            data_at_sampling_height, used_dobjs_at_sampling_height = combine_datasets(
+                loaded_datasets, station.id, sampling_height, c.gas)
             if data_at_sampling_height.empty:
                 print(f'No data found for station {station.id} and sampling height {sampling_height} m.')
                 continue
@@ -235,7 +261,7 @@ def main():
                 if dobj.references.citationString is not None:
                     citations.append(dobj.references.citationString)
                 short_hashsums.append(dobj.hash[:24])
-            file_authors_cleaned = clean_and_sort_authors(file_authors)
+            file_authors_cleaned = clean_and_sort_authors(file_authors, c.default_author_weight)
             collection_authors.extend(file_authors)
             _ = timeit(combining_datasets_end_time, f'Handle authors and citations for station {station.id} and sampling height {sampling_height}', c.print_timing_messages)
 
@@ -277,7 +303,7 @@ def main():
         global_avg_filtered = pd.DataFrame()
 
     # Handle authors to the Obspack collection.
-    collection_authors_cleaned = clean_and_sort_authors(collection_authors)
+    collection_authors_cleaned = clean_and_sort_authors(collection_authors, c.default_author_weight)
     with open(Path(c.output, f'authors_{c.gas}.pkl'), 'wb') as authors_file:
         pickle.dump(collection_authors_cleaned, authors_file)
     # Save JSON to be pasted in the DOI app for minting the DOI of the Obspack release.
@@ -305,7 +331,7 @@ def main():
 
     # Produce netCDF and CSV files, as well as figures.
     print(f'\n\n{"_"*122}\nWriting data...')
-    writing_data_start_time = datetime.now(tz=timezone.utc)
+    writing_data_start_time = datetime.now(tz=UTC)
     n_stations = len(content_from_all_sampling_heights)
     station_counter = 0
     row_counter = 0
@@ -315,21 +341,21 @@ def main():
     obspack_citation = doi_citation(c.doi)
     for station_id, station_content in content_from_all_sampling_heights.items():
         print(f'\n\n{"-"*122}\nStation {station_id} ({station_counter+1}/{n_stations})\n{"-"*122}')
-        writing_station_data_start_time = datetime.now(tz=timezone.utc)
+        writing_station_data_start_time = datetime.now(tz=UTC)
         n_heights = len(station_content.keys())
-        station_extra_info = extract_station_extra_info(icos_stations, station_id)
+        station_extra_info = extract_station_extra_info(icos_stations, station_id, c.file_icos_stations)
         for sampling_height, sampling_height_content in station_content.items():
-            writing_sampling_height_data_start_time = datetime.now(tz=timezone.utc)
+            writing_sampling_height_data_start_time = datetime.now(tz=UTC)
             # If a station has more than one measurement height, it is considered a "tower-insitu".
             # If a station has one measurement height, it is considered a "surface-insitu".
             if n_heights > 1:
                 filename = '_'.join([
                     c.gas, station_id.lower(), 'tower-insitu', str(station_extra_info.lab_id),
-                    f'allvalid-{int(sampling_height)}magl'])
+                    f'{int(sampling_height)}magl'])
             else:
                 filename = '_'.join([
                     c.gas, station_id.lower(), 'surface-insitu', str(station_extra_info.lab_id),
-                    'allvalid'])
+                    f'{int(sampling_height)}magl'])
 
             if c.do_png:
                 plot_timeseries_station(
@@ -346,7 +372,7 @@ def main():
                     height=sampling_height, authors=sampling_height_content.authors,
                     citations=sampling_height_content.citations, nc_cnt=dataset_id, row_counter=row_counter,
                     hashsums=sampling_height_content.hashsums,
-                    dataset_creation_data=datetime.now(tz=timezone.utc),
+                    dataset_creation_data=datetime.now(tz=UTC),
                     obspack_creation_date=writing_data_start_time.isoformat(),
                     obspack_name=obspack_name, obspack_citation=obspack_citation)
                 data_writer.produce_files()
@@ -377,12 +403,13 @@ def main():
 
     pd.DataFrame(nc_files_info_for_uploader).to_csv(c.info_about_produced_files)
 
-def extract_station_extra_info(icos_stations: pd.DataFrame, station_id: str) -> StationExtraInfo:
+def extract_station_extra_info(
+        icos_stations: pd.DataFrame, station_id: str, icos_stations_file: Path) -> StationExtraInfo:
     cond = icos_stations['Hist'] == station_id
     if sum(cond) == 0:
         print(
             f'No information about station {station_id} is available in the file at'
-            f' {c.file_icos_stations}.')
+            f' {icos_stations_file}.')
         tz = _prompt_for_timezone(station_id)
         station_extra_info = StationExtraInfo(
             icos_id=station_id, icos_labeled='No', oscar_id='n.a.', lab_id=-1, lab_name='', timezone=tz)
@@ -396,7 +423,7 @@ def extract_station_extra_info(icos_stations: pd.DataFrame, station_id: str) -> 
         except ValueError:
             print(
                 f'Time zone for station {station_id} is not provided in the file at'
-                f' {c.file_icos_stations}.')
+                f' {icos_stations_file}.')
             tz = _prompt_for_timezone(station_id)
         station_extra_info = StationExtraInfo(
             icos_id=station_id,
@@ -408,13 +435,14 @@ def extract_station_extra_info(icos_stations: pd.DataFrame, station_id: str) -> 
         )
     if sum(cond) > 1:
         print(
-            f'Station {station_id} appears more than once in the file at {c.file_icos_stations}. '
+            f'Station {station_id} appears more than once in the file at {icos_stations_file}. '
             'The first occurence is used.')
     return station_extra_info
 
-def dobjs_from_station_by_sampling_height(station: StationLite) -> dict[float, list[DataObject]]:
+def dobjs_from_station_by_sampling_height(
+        station: StationLite, gas: str) -> dict[float, list[DataObject]]:
     dobjs_per_sampling_height: dict[float, list[DataObject]] = {}
-    specs = list(specs_per_gas[c.gas].values())
+    specs = list(specs_per_gas[gas].values())
     dobjs_lite = meta.list_data_objects(datatype=specs, station=station, limit=n_max_dobj)
     if len(dobjs_lite) == n_max_dobj:
         print(
@@ -431,7 +459,7 @@ def dobjs_from_station_by_sampling_height(station: StationLite) -> dict[float, l
         # they contain. The filename allows to determine which gas species the file is about.
         elif (
             dobj_lite.datatype_uri == fasttrack_spec
-            and dobj_lite.filename.split('.')[-2].split('_')[-1].lower() != c.gas):
+            and dobj_lite.filename.split('.')[-2].split('_')[-1].lower() != gas):
             continue
         else:
             sampling_height = dobj_lite.sampling_height
@@ -442,8 +470,8 @@ def dobjs_from_station_by_sampling_height(station: StationLite) -> dict[float, l
                 .setdefault(sampling_height, [])\
                 .append(meta.get_dobj_meta(dobj_lite))
     # Add deprecated data objects for some stations and sampling heights.
-    if station.id in deprecated_dobjs_to_use[c.gas].keys():
-        for h, urls in deprecated_dobjs_to_use[c.gas][station.id].items():
+    if station.id in deprecated_dobjs_to_use[gas].keys():
+        for h, urls in deprecated_dobjs_to_use[gas][station.id].items():
             dobjs_per_sampling_height.setdefault(h, []).extend([meta.get_dobj_meta(url) for url in urls])
     return dobjs_per_sampling_height
 
@@ -469,11 +497,13 @@ def author_from_person(person: Person) -> Author:
         end=None
     )
 
-def clean_and_sort_authors(authors: list[Author]) -> list[AuthorWithWeight]:
+def clean_and_sort_authors(authors: list[Author], default_weight: int) -> list[AuthorWithWeight]:
     """
     Clean and sort a list of authors.
     :param `authors`:
         A list of `Author`s.
+    :param `default_weight`:
+        Citation weight to assign to authors whose weight is not set in the metadata.
     :return:
         A sorted list of `Author`s.
     """
@@ -487,7 +517,7 @@ def clean_and_sort_authors(authors: list[Author]) -> list[AuthorWithWeight]:
         # If there is only one instance of the author with this URI, keep it.
         if len(authors_with_same_uri) == 1:
             authors_cleaned.append(AuthorWithWeight.from_author(
-                authors_with_same_uri[0], c.default_author_weight))
+                authors_with_same_uri[0], default_weight))
             continue
         # If there are multiple instances of the author with this URI, keep the one with the latest
         # start date among those who have no end date (which indicates that it is the current information).
@@ -498,7 +528,7 @@ def clean_and_sort_authors(authors: list[Author]) -> list[AuthorWithWeight]:
         if len(current_authors) > 0:
             current_authors.sort(key=lambda author: author.start or '', reverse=True)
             authors_cleaned.append(AuthorWithWeight.from_author(
-                current_authors[0], c.default_author_weight, imposed_weight=max_weight))
+                current_authors[0], default_weight, imposed_weight=max_weight))
             continue
         # If there is no current instance of the author, keep the one with the latest end date.
         # Use the maximum weight of all instances of the author (if available).
@@ -507,98 +537,131 @@ def clean_and_sort_authors(authors: list[Author]) -> list[AuthorWithWeight]:
         if len(authors_with_end_date) > 0:
             authors_with_end_date.sort(key=lambda author: author.end or '', reverse=True)
             authors_cleaned.append(AuthorWithWeight.from_author(
-                authors_with_end_date[0], c.default_author_weight, imposed_weight=max_weight))
+                authors_with_end_date[0], default_weight, imposed_weight=max_weight))
             continue
         # If none of the instances of the author has an end date, keep the one with the highest weight.
         # If none of the instances has a weight, assign the default weight.
         authors_with_same_uri.sort(key=lambda author: author.weight or 0, reverse=True)
         authors_cleaned.append(AuthorWithWeight.from_author(
-            authors_with_same_uri[0], c.default_author_weight))
+            authors_with_same_uri[0], default_weight))
     authors_cleaned.sort(
         key=lambda author: (-author.weight, author.last_name, author.first_name))
     return authors_cleaned
 
-def combine_data_files(
-        dobjs: list[DataObject], station_id: str, sampling_height: float
+def load_datasets(
+        dobjs: list[DataObject], gas: str, use_flags: bool, zip_dir: Path,
+        use_cached_datafiles: bool) -> list[LoadedDataset]:
+    """
+    Read and normalize the content of every data object that holds data about `gas`.
+    This is the only part of the combination that reads files or accesses the network, so that
+    `combine_datasets` can work purely on the result.
+    :param `dobjs`:
+        A list of `DataObject` that are related to a station and sampling height.
+    :param `gas`:
+        The gas species being processed.
+    :param `use_flags`:
+        Whether to keep only the data points whose quality flag is considered good.
+    :param `zip_dir`, `use_cached_datafiles`:
+        Passed on to `get_dataset`.
+    :return:
+        One `LoadedDataset` per data object holding data about `gas`, in the order of `dobjs`.
+    """
+
+    def get_datetime(s: pd.Series) -> datetime:
+        return datetime(s['Year'], s['Month'], s['Day'], s['Hour'], s['Minute'], tzinfo=UTC)
+
+    loaded_datasets: list[LoadedDataset] = []
+    for dobj in dobjs:
+        for data_type in ['historic', 'L2', 'fasttrack', 'nrt']:
+            if dobj.specification.self.uri == specs_per_gas[gas][data_type]:
+                dataset: pd.DataFrame = get_dataset(dobj, zip_dir, use_cached_datafiles)
+                dataset = dataset.rename({'DecimalDate': 'JulDate', gas: 'Meas'}, axis=1)
+                dataset['Datetime'] = dataset.apply(get_datetime, axis=1)
+                dataset['Level'] = data_level_per_data_type[data_type]
+                if use_flags:
+                    dataset = dataset[dataset['Flag'].isin(good_flags_per_data_type[data_type])]
+                loaded_datasets.append(LoadedDataset(dobj=dobj, data_type=data_type, data=dataset))
+    return loaded_datasets
+
+def combine_datasets(
+        loaded_datasets: list[LoadedDataset], station_id: str, sampling_height: float, gas: str
         ) -> tuple[pd.DataFrame, list[DataObject]]:
     """
-    Combine datasets from a given station and sampling height.
-    :param `dobjs`:
-        A list of `DataObject` that are related to the station and sampling height.
+    Combine the datasets of a given station and sampling height into a single one.
+    Performs no I/O; the datasets are read beforehand by `load_datasets`.
+    :param `loaded_datasets`:
+        The datasets of the station and sampling height, as returned by `load_datasets`.
     :param `station_id`:
         Station ID code.
     :param `sampling_height`:
         Sampling height in meters.
+    :param `gas`:
+        The gas species being processed.
     :return:
-        A pandas DataFrame combining all datasets in `dobjs` and a list of unused data objects.
+        A pandas DataFrame combining all datasets and the list of data objects that were used.
     """
-
-    def get_datetime(s: pd.Series) -> datetime:
-        return datetime(s['Year'], s['Month'], s['Day'], s['Hour'], s['Minute'], tzinfo=timezone.utc)
     data_per_type: dict[str, pd.DataFrame] = {}
     hashsums_of_used_dobjs: dict[str, list[str]] = {}
     start_per_data_type: dict[str, datetime | None] = {}
     stop_per_data_type: dict[str, datetime | None] = {}
-    for dobj in dobjs:
-        for data_type in ['historic', 'L2', 'fasttrack', 'nrt']:
-            if dobj.specification.self.uri == specs_per_gas[c.gas][data_type]:
-                dataset: pd.DataFrame = get_dataset(dobj)
-                dataset = dataset.rename({'DecimalDate': 'JulDate', c.gas: 'Meas'}, axis=1)
-                dataset['Datetime'] = dataset.apply(get_datetime, axis=1)
-                dataset['Level'] = data_level_per_data_type[data_type]
-                if c.useflags:
-                    dataset = dataset[dataset['Flag'].isin(good_flags_per_data_type[data_type])]
-                # There should be at most one dataset of each type for a given station and sampling height.
-                # If more than one is found, keep the one with the most recent data unless the additional
-                # datasets were added manually among the deprecated datasets that need to be included.
-                if data_type in data_per_type.keys():
-                    additional_dobj_is_needed = (
-                        station_id in deprecated_dobjs_to_use[c.gas].keys()
-                        and sampling_height in deprecated_dobjs_to_use[c.gas][station_id].keys()
-                        and f'https://meta.icos-cp.eu/objects/{dobj.hash[:24]}'
-                        in deprecated_dobjs_to_use[c.gas][station_id][sampling_height])
-                    if additional_dobj_is_needed:
-                        if dataset['Datetime'].iloc[-1] < data_per_type[data_type]['Datetime'].iloc[0]:
-                            data_per_type[data_type] = pd.concat([dataset, data_per_type[data_type]])
-                            hashsums_of_used_dobjs[data_type].append(dobj.hash)
-                        elif dataset['Datetime'].iloc[0] > data_per_type[data_type]['Datetime'].iloc[-1]:
-                            data_per_type[data_type] = pd.concat([data_per_type[data_type], dataset])
-                            hashsums_of_used_dobjs[data_type].append(dobj.hash)
-                        else:
-                            print(
-                                f'Overlap in time between multiple datasets of type "{data_type} for station'
-                                f' {station_id} at sampling height {sampling_height} m. Datasets were not'
-                                ' merged.')
-                    else:
-                        print(
-                            f'More than one dataset of type "{data_type}" was found when processing'
-                            f' station {station_id} at sampling height {sampling_height} m.'
-                            ' The dataset with the most recent data is used.')
-                        if dataset['Datetime'].iloc[-1] < data_per_type[data_type]['Datetime'].iloc[-1]:
-                            continue
-                        else:
-                            hashsums_of_used_dobjs[data_type] = [dobj.hash]
+    for loaded_dataset in loaded_datasets:
+        dobj = loaded_dataset.dobj
+        data_type = loaded_dataset.data_type
+        dataset = loaded_dataset.data
+        # There should be at most one dataset of each type for a given station and sampling height.
+        # If more than one is found, keep the one with the most recent data unless the additional
+        # datasets were added manually among the deprecated datasets that need to be included.
+        if data_type in data_per_type.keys():
+            additional_dobj_is_needed = (
+                station_id in deprecated_dobjs_to_use[gas].keys()
+                and sampling_height in deprecated_dobjs_to_use[gas][station_id].keys()
+                and f'https://meta.icos-cp.eu/objects/{dobj.hash[:24]}'
+                in deprecated_dobjs_to_use[gas][station_id][sampling_height])
+            if additional_dobj_is_needed:
+                if dataset['Datetime'].iloc[-1] < data_per_type[data_type]['Datetime'].iloc[0]:
+                    data_per_type[data_type] = pd.concat([dataset, data_per_type[data_type]])
+                    hashsums_of_used_dobjs[data_type].append(dobj.hash)
+                elif dataset['Datetime'].iloc[0] > data_per_type[data_type]['Datetime'].iloc[-1]:
+                    data_per_type[data_type] = pd.concat([data_per_type[data_type], dataset])
+                    hashsums_of_used_dobjs[data_type].append(dobj.hash)
+                else:
+                    print(
+                        f'Overlap in time between multiple datasets of type "{data_type} for station'
+                        f' {station_id} at sampling height {sampling_height} m. Datasets were not'
+                        ' merged.')
+            else:
+                print(
+                    f'More than one dataset of type "{data_type}" was found when processing'
+                    f' station {station_id} at sampling height {sampling_height} m.'
+                    ' The dataset with the most recent data is used.')
+                if dataset['Datetime'].iloc[-1] < data_per_type[data_type]['Datetime'].iloc[-1]:
+                    continue
                 else:
                     data_per_type[data_type] = dataset
-                    hashsums_of_used_dobjs.setdefault(data_type, []).append(dobj.hash)
-                # Extract first and last timestamp of each dataset using metadata.
-                if isinstance(dobj.specificInfo, SpatioTemporalMeta):
-                    start_per_data_type[data_type] = \
-                        datetime.fromisoformat(dobj.specificInfo.temporal.interval.start)
-                    stop_per_data_type[data_type] = \
-                        datetime.fromisoformat(dobj.specificInfo.temporal.interval.stop)
-                elif dobj.specificInfo.acquisition.interval is not None:
-                    start_per_data_type[data_type] = \
-                        datetime.fromisoformat(dobj.specificInfo.acquisition.interval.start)
-                    stop_per_data_type[data_type] = \
-                        datetime.fromisoformat(dobj.specificInfo.acquisition.interval.stop)
-                else:
-                    start_per_data_type[data_type] = None
-                    stop_per_data_type[data_type] = None
+                    hashsums_of_used_dobjs[data_type] = [dobj.hash]
+        else:
+            data_per_type[data_type] = dataset
+            hashsums_of_used_dobjs.setdefault(data_type, []).append(dobj.hash)
+        # Extract first and last timestamp of each dataset using metadata.
+        if isinstance(dobj.specificInfo, SpatioTemporalMeta):
+            start_per_data_type[data_type] = \
+                datetime.fromisoformat(dobj.specificInfo.temporal.interval.start)
+            stop_per_data_type[data_type] = \
+                datetime.fromisoformat(dobj.specificInfo.temporal.interval.stop)
+        elif dobj.specificInfo.acquisition.interval is not None:
+            start_per_data_type[data_type] = \
+                datetime.fromisoformat(dobj.specificInfo.acquisition.interval.start)
+            stop_per_data_type[data_type] = \
+                datetime.fromisoformat(dobj.specificInfo.acquisition.interval.stop)
+        else:
+            start_per_data_type[data_type] = None
+            stop_per_data_type[data_type] = None
 
     hashsums_of_all_used_dobjs: list[str] = [
         hashsum for hashsums in hashsums_of_used_dobjs.values() for hashsum in hashsums]
-    used_dobjs: list[DataObject] = [dobj for dobj in dobjs if dobj.hash in hashsums_of_all_used_dobjs]
+    used_dobjs: list[DataObject] = [
+        loaded_dataset.dobj for loaded_dataset in loaded_datasets
+        if loaded_dataset.dobj.hash in hashsums_of_all_used_dobjs]
 
     # Combine the datasets of different data types.
     # The data types are ordered in the sequence: 'historic' -> 'L2' -> 'fasttrack' -> 'nrt'
@@ -635,12 +698,12 @@ def combine_data_files(
 
     return full_dataset.set_index('Datetime'), used_dobjs
 
-def get_dataset(dobj: DataObject) -> pd.DataFrame:
-    path_to_file = Path(c.zip, dobj.fileName)
+def get_dataset(dobj: DataObject, zip_dir: Path, use_cached_datafiles: bool) -> pd.DataFrame:
+    path_to_file = Path(zip_dir, dobj.fileName)
     print(f'  Processing file {path_to_file}...')
-    if not path_to_file.exists() or not c.use_cached_datafiles:
-        filename = data.save_to_folder(f'https://meta.icos-cp.eu/objects/{dobj.hash[:24]}', str(c.zip))
-        path_to_file = Path(c.zip, filename)
+    if not path_to_file.exists() or not use_cached_datafiles:
+        filename = data.save_to_folder(f'https://meta.icos-cp.eu/objects/{dobj.hash[:24]}', str(zip_dir))
+        path_to_file = Path(zip_dir, filename)
     if path_to_file.suffix == '.zip':
         zf = ZipFile(path_to_file, 'r')
         datafiles = [
