@@ -83,7 +83,7 @@ class DataWriter:
 
     def produce_files(self) -> None:
         """Produce the netCDF and CSV files."""
-        start_time = dt.datetime.now(dt.timezone.utc)
+        start_time = dt.datetime.now(dt.UTC)
         variables = self._calculate_variables()
         time_after_calculating_variables = timeit(start_time, f'    Calculate variables for {self.filename}', self.config.print_timing_messages)
         self._initialize_netcdf()
@@ -454,7 +454,7 @@ class DataWriter:
         # depends on the pandas version and on how the index was built).
         timestamps = (index - EPOCH) // pd.Timedelta('1s')
         index_mid = index + dt.timedelta(seconds=HALF_INTERVAL_IN_SEC)
-        time_before_calculating_temporal_variables = dt.datetime.now(dt.timezone.utc)
+        time_before_calculating_temporal_variables = dt.datetime.now(dt.UTC)
         variables['start_time'] = timestamps
         variables['time'] = timestamps + HALF_INTERVAL_IN_SEC
         variables['datetime'] = [t.isoformat().replace('+00:00', 'Z') for t in index_mid]
@@ -502,7 +502,7 @@ class DataWriter:
                 self.netcdf_dataset[variable][:] = values
 
     def _produce_csv_file(self, variables: dict[str, Any]):
-        start_time = dt.datetime.now(dt.timezone.utc)
+        start_time = dt.datetime.now(dt.UTC)
         order_of_variables = [
             'datetime', 'year', 'month', 'day', 'hour', 'minute', 'second',
             'time', 'start_time', 'time_decimal', 'value', 'value_std_dev', 'nvalue',

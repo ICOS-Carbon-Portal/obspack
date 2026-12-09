@@ -1,7 +1,7 @@
 # Standard library imports.
 import pickle
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -149,7 +149,7 @@ def main():
         f'\nTitle for DOI: {c.title_for_doi}'
         f'\nDescription for DOI: {c.description_for_doi}'
         f'\n\n{"_"*122}\nProcessing metadata and data...')
-    collecting_info_start_time = datetime.now(tz=timezone.utc)
+    collecting_info_start_time = datetime.now(tz=UTC)
     content_from_all_sampling_heights: dict[str, dict[float, SamplingHeightContent]] = {}
     collection_authors: list[Author] = []
     geo_locations: list[GeoLocation] = []
@@ -164,7 +164,7 @@ def main():
         if station.id in gases_to_skip.keys() and c.gas in gases_to_skip[station.id]:
             print(f'Skipping station {station.id} (see dict `gases_to_skip`).')
             continue
-        fetching_station_info_start_time = datetime.now(tz=timezone.utc)
+        fetching_station_info_start_time = datetime.now(tz=UTC)
         station_meta = meta.get_station_meta(station.uri)
         # Filter out stations that are not ATC stations or ICOS stations of level 1 or 2.
         if not isinstance(station_meta.specificInfo, AtcStationSpecifics):
@@ -214,7 +214,7 @@ def main():
                 f' Sampling height: {sampling_height} m,'
                 f' Processing {len(dobjs_at_sampling_height)} file(s)')
 
-            fetching_sampling_height_start_time = datetime.now(tz=timezone.utc)
+            fetching_sampling_height_start_time = datetime.now(tz=UTC)
             # Read the data files, then produce one dataset (pandas.DataFrame) with all datasets
             # from the current station and sampling height.
             loaded_datasets = load_datasets(
@@ -331,7 +331,7 @@ def main():
 
     # Produce netCDF and CSV files, as well as figures.
     print(f'\n\n{"_"*122}\nWriting data...')
-    writing_data_start_time = datetime.now(tz=timezone.utc)
+    writing_data_start_time = datetime.now(tz=UTC)
     n_stations = len(content_from_all_sampling_heights)
     station_counter = 0
     row_counter = 0
@@ -341,11 +341,11 @@ def main():
     obspack_citation = doi_citation(c.doi)
     for station_id, station_content in content_from_all_sampling_heights.items():
         print(f'\n\n{"-"*122}\nStation {station_id} ({station_counter+1}/{n_stations})\n{"-"*122}')
-        writing_station_data_start_time = datetime.now(tz=timezone.utc)
+        writing_station_data_start_time = datetime.now(tz=UTC)
         n_heights = len(station_content.keys())
         station_extra_info = extract_station_extra_info(icos_stations, station_id, c.file_icos_stations)
         for sampling_height, sampling_height_content in station_content.items():
-            writing_sampling_height_data_start_time = datetime.now(tz=timezone.utc)
+            writing_sampling_height_data_start_time = datetime.now(tz=UTC)
             # If a station has more than one measurement height, it is considered a "tower-insitu".
             # If a station has one measurement height, it is considered a "surface-insitu".
             if n_heights > 1:
@@ -372,7 +372,7 @@ def main():
                     height=sampling_height, authors=sampling_height_content.authors,
                     citations=sampling_height_content.citations, nc_cnt=dataset_id, row_counter=row_counter,
                     hashsums=sampling_height_content.hashsums,
-                    dataset_creation_data=datetime.now(tz=timezone.utc),
+                    dataset_creation_data=datetime.now(tz=UTC),
                     obspack_creation_date=writing_data_start_time.isoformat(),
                     obspack_name=obspack_name, obspack_citation=obspack_citation)
                 data_writer.produce_files()
@@ -568,7 +568,7 @@ def load_datasets(
     """
 
     def get_datetime(s: pd.Series) -> datetime:
-        return datetime(s['Year'], s['Month'], s['Day'], s['Hour'], s['Minute'], tzinfo=timezone.utc)
+        return datetime(s['Year'], s['Month'], s['Day'], s['Hour'], s['Minute'], tzinfo=UTC)
 
     loaded_datasets: list[LoadedDataset] = []
     for dobj in dobjs:

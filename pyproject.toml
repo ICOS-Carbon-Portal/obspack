@@ -80,6 +80,7 @@ lint.ignore = [
   "E501",  # line too long (we already control with line-length)
   "PLR0912", # too many branches (can be noisy in scientific code)
   "PLR0913", # too many arguments (can be noisy in scientific code)
+  "PLR0917", # too many positional arguments (can be noisy in scientific code)
   "UP007",
 ]
 
