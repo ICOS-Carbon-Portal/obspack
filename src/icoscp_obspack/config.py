@@ -10,36 +10,16 @@ import yaml
 
 # Local application/library specific imports.
 from icoscp_obspack.citation import doi_citation
+from icoscp_obspack.tracers import TRACERS, Tracer
 
 YAML_CONFIG = '../config.yml'
 
 
-@dataclass(frozen=True)
-class GasSpec:
-    """Constants describing one of the gases the application supports."""
-    conversion_factor: float
-    calibration_scale: str
-    plot_gas_label: str
-    plot_unit_label: str
-    plot_limy: tuple[int, int]
-
-
-# The gases the application supports. Adding an entry here is not sufficient on its own:
-# `specs_per_gas` and `first_dataset_id` in metadata_and_data_processing.py, and the object
-# specifications in data_writer.py, need a matching entry as well.
-GAS_SPECS: dict[str, GasSpec] = {
-    'co2': GasSpec(1e-6, 'WMO CO2 X2019', 'CO${_2}$', '[µmol/mol]', (380, 460)),
-    'ch4': GasSpec(1e-9, 'WMO X2004A', 'CH${_4}$', '[nmol/mol]', (1800, 2500)),
-    'n2o': GasSpec(1e-9, 'NOAA-2006A', 'N${_2}$O', '[nmol/mol]', (315, 370)),
-    'co': GasSpec(1e-9, 'WMO X2014A', 'CO', '[nmol/mol]', (0, 600)),
-}
-
-
 @dataclass()
 class YamlConfig:
-    gas: str
+    tracer: str
     doi: str
-    all_gases_obspack_doi: str
+    all_tracers_obspack_doi: str
     dois_for_default_citations: list[str]
     obspack_product_description: str
     obspack_product_name: str | None
@@ -86,20 +66,19 @@ class Config:
         with open(YAML_CONFIG) as yaml_handler:
             config = YamlConfig(**yaml.safe_load(yaml_handler))
 
-        # Reject an unsupported gas before any other work is done, so that the failure is
+        # Reject an unsupported tracer before any other work is done, so that the failure is
         # reported here rather than as a missing attribute much later in the run.
-        if config.gas not in GAS_SPECS:
-            possible_values = ', '.join(f"'{gas}'" for gas in GAS_SPECS)
-            raise ValueError(f'Invalid gas: {config.gas}.\nPossible values are {possible_values}.')
-        gas_spec = GAS_SPECS[config.gas]
+        if config.tracer not in TRACERS:
+            possible_values = ', '.join(f"'{key}'" for key in TRACERS)
+            raise ValueError(f'Invalid tracer: {config.tracer}.\nPossible values are {possible_values}.')
 
         # Directories to be created by `create_output_directories()`. Collected while the paths
         # below are resolved, so that constructing a Config does not touch the filesystem.
         self._directories_to_create: list[Path] = []
 
-        self.gas: str = config.gas
+        self.tracer: Tracer = TRACERS[config.tracer]
         self.doi: str = config.doi
-        self.all_gases_obspack_doi: str = config.all_gases_obspack_doi
+        self.all_tracers_obspack_doi: str = config.all_tracers_obspack_doi
         self.dois_for_default_citations: list[str] = config.dois_for_default_citations
         self.obspack_product_description: str = config.obspack_product_description
         self.obspack_product_name: str | None = config.obspack_product_name
@@ -117,7 +96,7 @@ class Config:
             config.resource_type_for_doi, 'compressed ZIP archive')
         self.format_info_for_doi: str = self._value_with_default(
             config.format_info_for_doi, (
-                'Compressed ZIP archive of netcdf and ASCII files with semicolon separated columns.'
+                'Compressed ZIP archive of netcdf and ASCII files with space-separated columns.'
                 ' Overview pictures of recent data and trend plots since 2010 are provided as bitmaps'
                 ' in png format.')
             )
@@ -140,11 +119,11 @@ class Config:
         self.useflags: bool = self._value_with_default(config.use_flags, True)
 
         self.input: Path = self._init_path(Path('input'), config.input)
-        self.output: Path = self._init_path(Path('output', config.gas), config.output)
+        self.output: Path = self._init_path(Path('output', config.tracer), config.output)
         self.doi_json_file: Path = self._init_path(
-            Path(self.output, f'doi_json_{config.gas}.json'), config.doi_json_file, 'file')
+            Path(self.output, f'doi_json_{config.tracer}.json'), config.doi_json_file, 'file')
         self.info_about_produced_files: Path = self._init_path(
-            Path(self.output, f'info_about_produced_files_for_{config.gas}.csv'),
+            Path(self.output, f'info_about_produced_files_for_{config.tracer}.csv'),
             config.info_about_produced_files, 'file')
         self.nc: Path = self._init_path(Path(self.output, 'nc'), config.nc)
         self.json: Path = self._init_path(Path(self.output, 'json'), config.json)
@@ -158,12 +137,6 @@ class Config:
             Path(self.input, 'lab_numbers.csv'), config.lab_numbers, 'file')
         self.file_icos_stations: Path = self._init_path(
             Path(self.input, 'icos_stations.csv'), config.icos_stations, 'file')
-
-        self.conversion_factor: float = gas_spec.conversion_factor
-        self.calibration_scale: str = gas_spec.calibration_scale
-        self.plot_gas_label: str = gas_spec.plot_gas_label
-        self.plot_unit_label: str = gas_spec.plot_unit_label
-        self.plot_limy: tuple[int, int] = gas_spec.plot_limy
 
         self.default_author_weight: int = self._value_with_default(config.default_author_weight, 0)
         self.print_timing_messages: bool = self._value_with_default(config.print_timing_messages, False)
@@ -206,7 +179,7 @@ class Config:
         return path
 
 def create_obspack_release_name(config: Config, dt: datetime | None = None) -> str:
-    elements = ['obspack', config.gas, '466']
+    elements = ['obspack', config.tracer.key, '466']
     if config.obspack_product_name is not None:
         elements.append(config.obspack_product_name)
     elements.append(config.obspack_product_version)

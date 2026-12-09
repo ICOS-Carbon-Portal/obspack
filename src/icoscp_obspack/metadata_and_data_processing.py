@@ -1,5 +1,6 @@
 # Standard library imports.
 import pickle
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
@@ -7,10 +8,11 @@ from pathlib import Path
 from zipfile import ZipFile
 
 # Related third party imports.
+import numpy as np
 import pandas as pd
 from icoscp_core.icos import ATMO_STATION, data, meta
 from icoscp_core.metaclient import Station
-from icoscp_core.metacore import AtcStationSpecifics, DataObject, Person, SpatioTemporalMeta
+from icoscp_core.metacore import AtcStationSpecifics, DataObject, Person
 from icoscp_core.queries.stationlist import StationLite
 from icoscp_core.rolemeta import Membership
 from pandas._typing import DtypeArg
@@ -18,7 +20,12 @@ from pandas._typing import DtypeArg
 # Local application/library specific imports.
 from icoscp_obspack.citation import Author, AuthorWithWeight, citation, doi_citation
 from icoscp_obspack.config import Config, create_obspack_release_name
-from icoscp_obspack.data_writer import DataWriter, NetcdfFileInfoForUploader, StationExtraInfo
+from icoscp_obspack.data_writer import (
+    INT_FILL_VALUE,
+    DataWriter,
+    NetcdfFileInfoForUploader,
+    StationExtraInfo,
+)
 from icoscp_obspack.doi import GeoLocation, GeoLocationPoint, produce_doi_meta
 from icoscp_obspack.geo_json import (
     GeoFeature,
@@ -29,47 +36,21 @@ from icoscp_obspack.geo_json import (
     save_geo_json_pickle,
 )
 from icoscp_obspack.plotting import get_global_average, ghg_filter_ts, plot_timeseries_station
-from icoscp_obspack.utils import timeit
+from icoscp_obspack.tracers import (
+    DATA_LEVEL_PER_TYPE,
+    GOOD_FLAGS_PER_TYPE,
+    SENTINEL_VALUE_FLAG,
+    SHARED_SPECS,
+    Sampling,
+    Tracer,
+)
+from icoscp_obspack.utils import output_logged_to, timeit, year_fraction
 
-fasttrack_spec = 'http://meta.icos-cp.eu/resources/cpmeta/atcGHGFastTrackNRTDataObject'
-specs_per_gas = {
-    'co2': {
-        'historic': 'http://meta.icos-cp.eu/resources/cpmeta/atcCo2Product',
-        'L2': 'http://meta.icos-cp.eu/resources/cpmeta/atcCo2L2DataObject',
-        'fasttrack': fasttrack_spec,
-        'nrt': 'http://meta.icos-cp.eu/resources/cpmeta/atcCo2NrtGrowingDataObject'},
-    'ch4': {
-        'historic': 'http://meta.icos-cp.eu/resources/cpmeta/atcCh4Product',
-        'L2': 'http://meta.icos-cp.eu/resources/cpmeta/atcCh4L2DataObject',
-        'fasttrack': fasttrack_spec,
-        'nrt': 'http://meta.icos-cp.eu/resources/cpmeta/atcCh4NrtGrowingDataObject'},
-    'n2o': {
-        'historic': 'http://meta.icos-cp.eu/resources/cpmeta/atcN2oProduct',
-        'L2': 'http://meta.icos-cp.eu/resources/cpmeta/atcN2oL2DataObject',
-        'fasttrack': fasttrack_spec,
-        'nrt': 'http://meta.icos-cp.eu/resources/cpmeta/atcN2oNrtGrowingDataObject'},
-    'co': {
-        'historic': 'http://meta.icos-cp.eu/resources/cpmeta/atcCoProduct',
-        'L2': 'http://meta.icos-cp.eu/resources/cpmeta/atcCoL2DataObject',
-        'fasttrack': fasttrack_spec,
-        'nrt': 'http://meta.icos-cp.eu/resources/cpmeta/atcCoNrtGrowingDataObject'}
-}
+# Everything specific to a tracer comes from its descriptor (see tracers.py). Adding support for
+# a tracer is done by adding a descriptor there; nothing in this module branches on the tracer's
+# identity.
 
-data_level_per_data_type = {'historic': 0, 'L2': 2, 'fasttrack': 15, 'nrt': 1}
-
-# Flags indicating data to be kept if the configuration parameter 'use_flags' is True
-# depending on the ICOS data level of the dataset.
-# 'historic' and 'L2' are level 2, while 'fasttrack' and 'nrt' are level 1.
-good_flags_per_data_type = {
-    'historic': ['O', 'U'],
-    'L2': ['O', 'U'],
-    'fasttrack': ['O', 'U'],
-    'nrt': ['U']}
-
-# Unique dataset ID in the obspack product.
-first_dataset_id = {'co2': 1000, 'ch4': 2000, 'n2o': 3000, 'co': 4000}
-
-# Maximum number of data objects that can be found for a given station and gas species.
+# Maximum number of data objects that can be found for a given station and tracer.
 # This limit is not expected to be reached anytime soon at any station, so it is not included
 # in the configuration file.
 n_max_dobj = 200
@@ -105,9 +86,8 @@ additional_authors: dict[str, list[Author]] = {
         )]
 }
 
-# Gases to skip for some station (to be revised before each ObsPack release).
-gases_to_skip: dict[str, list[str]] = {
-    'HEL': ['co'], 'HUN': ['n2o'], 'IPR': ['n2o'], 'PAL': ['n2o'], 'UTO': ['n2o'], 'WES': ['co']}
+# Tracers to skip for some station (to be revised before each ObsPack release).
+tracers_to_skip: dict[str, list[str]] = {'HUN': ['n2o'], 'IPR': ['n2o'], 'UTO': ['n2o']}
 
 # Sampling heights to skip for some stations (to be revised before each ObsPack release).
 sampling_heights_to_skip: dict[str, list[float]] = {'BIR': [2.5], 'HUN': [96], 'INE': [3], 'JFJ': [5]}
@@ -118,7 +98,10 @@ deprecated_dobjs_to_use: dict[str, dict[str, dict[float, list[str]]]] = {
     'co2': {},
     'ch4': {},
     'n2o': {},
-    'co': {}
+    'co': {},
+    'rn': {},
+    '14co2': {},
+    '14co2-flask': {}
 }
 #replace_sampling_height: dict[str, dict[float, float]] = {
 #    'HUN': {48: 50}
@@ -140,11 +123,20 @@ class LoadedDataset:
     data: pd.DataFrame
 
 def main():
-    # The gas is validated by Config, which also resolves the application's paths.
+    # The tracer is validated by Config, which also resolves the application's paths.
     c = Config()
     c.create_output_directories()
+    # One log per run, so that a second run does not overwrite the log of the first.
+    started = datetime.now(tz=UTC).strftime('%Y%m%dT%H%M%SZ')
+    log_path = Path(c.output, f'log_{c.tracer.key}_{started}.txt')
+    with output_logged_to(log_path):
+        print(f'Writing this output to {log_path.resolve()} as well.')
+        run(c)
+
+
+def run(c: Config):
     print(
-        f'Running ObsPack application for gas "{c.gas}"...'
+        f'Running ObsPack application for tracer "{c.tracer.key}"...'
         f'\nObsPack product name: {create_obspack_release_name(c)}'
         f'\nTitle for DOI: {c.title_for_doi}'
         f'\nDescription for DOI: {c.description_for_doi}'
@@ -161,8 +153,8 @@ def main():
     n_stations = len(meta_stations)
     for n, station in enumerate(meta_stations):
         print(f'\n\n{"-"*122}\nStation {station.id} ({n+1}/{n_stations})\n{"-"*122}')
-        if station.id in gases_to_skip.keys() and c.gas in gases_to_skip[station.id]:
-            print(f'Skipping station {station.id} (see dict `gases_to_skip`).')
+        if station.id in tracers_to_skip.keys() and c.tracer.key in tracers_to_skip[station.id]:
+            print(f'Skipping station {station.id} (see dict `tracers_to_skip`).')
             continue
         fetching_station_info_start_time = datetime.now(tz=UTC)
         station_meta = meta.get_station_meta(station.uri)
@@ -182,7 +174,7 @@ def main():
         fetching_station_info_end_time = timeit(fetching_station_info_start_time, f'Collect metadata and authors for station {station.id}', c.print_timing_messages)
 
         # Find all relevant data objects for a given station and separate them by sampling height.
-        dobjs_per_sampling_height = dobjs_from_station_by_sampling_height(station, c.gas)
+        dobjs_per_sampling_height = dobjs_from_station_by_sampling_height(station, c.tracer)
         if len(dobjs_per_sampling_height) == 0:
             continue
         _ = timeit(fetching_station_info_end_time, f'Find data objects for station {station.id} and organize them by sampling height', c.print_timing_messages)
@@ -218,9 +210,9 @@ def main():
             # Read the data files, then produce one dataset (pandas.DataFrame) with all datasets
             # from the current station and sampling height.
             loaded_datasets = load_datasets(
-                dobjs_at_sampling_height, c.gas, c.useflags, c.zip, c.use_cached_datafiles)
+                dobjs_at_sampling_height, c.tracer, c.useflags, c.zip, c.use_cached_datafiles)
             data_at_sampling_height, used_dobjs_at_sampling_height = combine_datasets(
-                loaded_datasets, station.id, sampling_height, c.gas)
+                loaded_datasets, station.id, sampling_height, c.tracer)
             if data_at_sampling_height.empty:
                 print(f'No data found for station {station.id} and sampling height {sampling_height} m.')
                 continue
@@ -304,15 +296,15 @@ def main():
 
     # Handle authors to the Obspack collection.
     collection_authors_cleaned = clean_and_sort_authors(collection_authors, c.default_author_weight)
-    with open(Path(c.output, f'authors_{c.gas}.pkl'), 'wb') as authors_file:
+    with open(Path(c.output, f'authors_{c.tracer.key}.pkl'), 'wb') as authors_file:
         pickle.dump(collection_authors_cleaned, authors_file)
     # Save JSON to be pasted in the DOI app for minting the DOI of the Obspack release.
     produce_doi_meta(c, collection_authors_cleaned, geo_locations)
     # Save contributor and creator info as json for the DOI minting.
     # These files are not needed anymore since the JSON created in the previous step includes
     # all information about creators and contributors, but it is kept here as legacy.
-    path_to_creators_file = Path(c.output, f'creators_{c.gas}.json')
-    path_to_contributors_file = Path(c.output, f'contributors_{c.gas}.json')
+    path_to_creators_file = Path(c.output, f'creators_{c.tracer.key}.json')
+    path_to_contributors_file = Path(c.output, f'contributors_{c.tracer.key}.json')
     with open(path_to_creators_file, 'w') as creators_file:
         creators_file.write(citation(collection_authors_cleaned, as_contrib=False))
     with open(path_to_contributors_file, 'w') as contributors_file:
@@ -320,8 +312,8 @@ def main():
     # Save GeoJSON of station locations. The GeoJSON can be used when uploading the Obspack release
     # to the data portal.
     geo_json = GeoJson(features=geo_features, type='FeatureCollection')
-    save_geo_json(geo_json, Path(c.output, f'GeoJSON_{c.gas}.json'))
-    save_geo_json_pickle(geo_json, Path(c.output, f'GeoJSON_{c.gas}.pkl'))
+    save_geo_json(geo_json, Path(c.output, f'GeoJSON_{c.tracer.key}.json'))
+    save_geo_json_pickle(geo_json, Path(c.output, f'GeoJSON_{c.tracer.key}.pkl'))
     # Wait for the DOI to be minted before continuing
     user_input = None
     while user_input is None:
@@ -336,7 +328,7 @@ def main():
     station_counter = 0
     row_counter = 0
     nc_files_info_for_uploader: list[NetcdfFileInfoForUploader] = []
-    dataset_id = first_dataset_id[c.gas]
+    dataset_id = c.tracer.first_dataset_id
     obspack_name = create_obspack_release_name(c, writing_data_start_time)
     obspack_citation = doi_citation(c.doi)
     for station_id, station_content in content_from_all_sampling_heights.items():
@@ -346,16 +338,14 @@ def main():
         station_extra_info = extract_station_extra_info(icos_stations, station_id, c.file_icos_stations)
         for sampling_height, sampling_height_content in station_content.items():
             writing_sampling_height_data_start_time = datetime.now(tz=UTC)
-            # If a station has more than one measurement height, it is considered a "tower-insitu".
-            # If a station has one measurement height, it is considered a "surface-insitu".
-            if n_heights > 1:
-                filename = '_'.join([
-                    c.gas, station_id.lower(), 'tower-insitu', str(station_extra_info.lab_id),
-                    f'{int(sampling_height)}magl'])
-            else:
-                filename = '_'.join([
-                    c.gas, station_id.lower(), 'surface-insitu', str(station_extra_info.lab_id),
-                    f'{int(sampling_height)}magl'])
+            # A station with more than one sampling height is a tower ('tower-insitu'), one with a
+            # single height a surface station ('surface-insitu'); the second half of the project
+            # depends on how the tracer is sampled.
+            platform = 'tower' if n_heights > 1 else 'surface'
+            project = f'{platform}-{c.tracer.sampling.project}'
+            filename = '_'.join([
+                c.tracer.parameter, station_id.lower(), project, str(station_extra_info.lab_id),
+                f'{int(sampling_height)}magl'])
 
             if c.do_png:
                 plot_timeseries_station(
@@ -367,7 +357,7 @@ def main():
 
             try:
                 data_writer = DataWriter(
-                    config=c, filename=filename, data=sampling_height_content.data,
+                    config=c, filename=filename, project=project, data=sampling_height_content.data,
                     station=sampling_height_content.station_meta, station_extra_info=station_extra_info,
                     height=sampling_height, authors=sampling_height_content.authors,
                     citations=sampling_height_content.citations, nc_cnt=dataset_id, row_counter=row_counter,
@@ -440,9 +430,9 @@ def extract_station_extra_info(
     return station_extra_info
 
 def dobjs_from_station_by_sampling_height(
-        station: StationLite, gas: str) -> dict[float, list[DataObject]]:
+        station: StationLite, tracer: Tracer) -> dict[float, list[DataObject]]:
     dobjs_per_sampling_height: dict[float, list[DataObject]] = {}
-    specs = list(specs_per_gas[gas].values())
+    specs = list(tracer.specs)
     dobjs_lite = meta.list_data_objects(datatype=specs, station=station, limit=n_max_dobj)
     if len(dobjs_lite) == n_max_dobj:
         print(
@@ -455,11 +445,12 @@ def dobjs_from_station_by_sampling_height(
                 f'Skipping data object {dobj_lite.uri} at station {station.uri} because sampling '
                 ' height is missing.')
             continue
-        # FastTrack objects all have the same specification, no matter which gas species' data
-        # they contain. The filename allows to determine which gas species the file is about.
+        # Some specifications are shared by several tracers and therefore do not say which tracer
+        # a given object is about; its file name does. Objects of a specification of the
+        # tracer's own need no such disambiguation.
         elif (
-            dobj_lite.datatype_uri == fasttrack_spec
-            and dobj_lite.filename.split('.')[-2].split('_')[-1].lower() != gas):
+            dobj_lite.datatype_uri in SHARED_SPECS
+            and dobj_lite.filename.split('.')[-2].split('_')[-1].lower() != tracer.file_name_token):
             continue
         else:
             sampling_height = dobj_lite.sampling_height
@@ -470,9 +461,9 @@ def dobjs_from_station_by_sampling_height(
                 .setdefault(sampling_height, [])\
                 .append(meta.get_dobj_meta(dobj_lite))
     # Add deprecated data objects for some stations and sampling heights.
-    if station.id in deprecated_dobjs_to_use[gas].keys():
-        for h, urls in deprecated_dobjs_to_use[gas][station.id].items():
-            dobjs_per_sampling_height.setdefault(h, []).extend([meta.get_dobj_meta(url) for url in urls])
+    deprecated_dobjs_at_station = deprecated_dobjs_to_use.get(tracer.key, {}).get(station.id, {})
+    for h, urls in deprecated_dobjs_at_station.items():
+        dobjs_per_sampling_height.setdefault(h, []).extend([meta.get_dobj_meta(url) for url in urls])
     return dobjs_per_sampling_height
 
 def author_from_membership(membership: Membership) -> Author:
@@ -549,43 +540,114 @@ def clean_and_sort_authors(authors: list[Author], default_weight: int) -> list[A
     return authors_cleaned
 
 def load_datasets(
-        dobjs: list[DataObject], gas: str, use_flags: bool, zip_dir: Path,
+        dobjs: list[DataObject], tracer: Tracer, use_flags: bool, zip_dir: Path,
         use_cached_datafiles: bool) -> list[LoadedDataset]:
     """
-    Read and normalize the content of every data object that holds data about `gas`.
+    Read and normalize the content of every data object that holds data about `tracer`.
     This is the only part of the combination that reads files or accesses the network, so that
     `combine_datasets` can work purely on the result.
     :param `dobjs`:
         A list of `DataObject` that are related to a station and sampling height.
-    :param `gas`:
-        The gas species being processed.
+    :param `tracer`:
+        The tracer being processed. Its `value_column` and `std_column` name the columns holding
+        the measurement and its standard deviation in the data files.
     :param `use_flags`:
         Whether to keep only the data points whose quality flag is considered good.
     :param `zip_dir`, `use_cached_datafiles`:
         Passed on to `get_dataset`.
     :return:
-        One `LoadedDataset` per data object holding data about `gas`, in the order of `dobjs`.
+        One `LoadedDataset` per data object holding data about `tracer`, in the order of `dobjs`.
+        Each row is timed by its 'Datetime', the start of the interval it covers, and its
+        'Duration', the length of that interval.
     """
+
+    loaded_datasets: list[LoadedDataset] = []
+    for dobj in dobjs:
+        data_type = tracer.specs.get(dobj.specification.self.uri)
+        if data_type is None:
+            continue
+        dataset: pd.DataFrame = get_dataset(dobj, zip_dir, use_cached_datafiles)
+        report_unaccounted_columns(dataset, tracer, dobj.fileName)
+        dataset = columns_from_header(dataset, tracer, dobj.fileName)
+        # Before the flag filtering, which relies on the flags this corrects.
+        dataset = mask_sentinels(dataset, tracer, GOOD_FLAGS_PER_TYPE[data_type], dobj.fileName)
+        dataset = dataset.rename(
+            {'DecimalDate': 'JulDate', tracer.value_column: 'Meas', tracer.std_column: 'Stdev'},
+            axis=1)
+        dataset['Datetime'] = sampling_starts(dataset, tracer.sampling)
+        dataset['Duration'] = sampling_intervals(dataset, tracer.sampling)
+        # Files that give no decimal date, such as the flask files, get one from the start.
+        if 'JulDate' not in dataset.columns:
+            dataset['JulDate'] = dataset['Datetime'].map(year_fraction)
+        dataset['Level'] = DATA_LEVEL_PER_TYPE[data_type]
+        if use_flags:
+            dataset = dataset[dataset['Flag'].isin(GOOD_FLAGS_PER_TYPE[data_type])]
+        loaded_datasets.append(LoadedDataset(dobj=dobj, data_type=data_type, data=dataset))
+    return loaded_datasets
+
+def report_unaccounted_columns(dataset: pd.DataFrame, tracer: Tracer, source: str) -> None:
+    """
+    Warn about the source columns that `tracer` does not account for, and about the columns it
+    leaves out for being empty that are not. Either way, the product may be missing something.
+    """
+    known_columns = tracer.known_columns()
+    unaccounted = [column for column in dataset.columns if column not in known_columns]
+    if unaccounted:
+        print(
+            f'Warning: {source}: column(s) {", ".join(unaccounted)} are unknown for tracer'
+            f' {tracer.key} and are left out of the product.')
+    filled = [
+        column for column in tracer.empty_columns
+        if column in dataset.columns and dataset[column].notna().any()]
+    if filled:
+        print(
+            f'Warning: {source}: column(s) {", ".join(sorted(filled))} hold values, but are left'
+            f' out of the product of tracer {tracer.key} for being empty in every file so far.')
+
+
+def columns_from_header(dataset: pd.DataFrame, tracer: Tracer, source: str) -> pd.DataFrame:
+    """
+    Add the columns of `tracer.header_columns` that the dataset lacks, from its header.
+
+    A column is set only when the header gives exactly one value for it, however many times;
+    otherwise it is left out, which writes it as missing, and a warning is printed.
+    """
+    for column, pattern in tracer.header_columns.items():
+        if column in dataset.columns:
+            continue
+        values = {
+            value for line in dataset.attrs.get('header', []) for value in re.findall(pattern, line)}
+        if len(values) != 1:
+            print(
+                f'Warning: {source}: no column {column}, and {len(values)} value(s) for it in the'
+                f' header instead of one; written as missing.')
+            continue
+        dataset = dataset.assign(**{column: int(values.pop())})
+    return dataset
+
+def sampling_starts(dataset: pd.DataFrame, sampling: Sampling) -> pd.Series:
+    """The start of the time interval covered by each row of a source dataset, in UTC."""
+    if sampling.start_column is not None:
+        return pd.to_datetime(dataset[sampling.start_column], utc=True)
 
     def get_datetime(s: pd.Series) -> datetime:
         return datetime(s['Year'], s['Month'], s['Day'], s['Hour'], s['Minute'], tzinfo=UTC)
 
-    loaded_datasets: list[LoadedDataset] = []
-    for dobj in dobjs:
-        for data_type in ['historic', 'L2', 'fasttrack', 'nrt']:
-            if dobj.specification.self.uri == specs_per_gas[gas][data_type]:
-                dataset: pd.DataFrame = get_dataset(dobj, zip_dir, use_cached_datafiles)
-                dataset = dataset.rename({'DecimalDate': 'JulDate', gas: 'Meas'}, axis=1)
-                dataset['Datetime'] = dataset.apply(get_datetime, axis=1)
-                dataset['Level'] = data_level_per_data_type[data_type]
-                if use_flags:
-                    dataset = dataset[dataset['Flag'].isin(good_flags_per_data_type[data_type])]
-                loaded_datasets.append(LoadedDataset(dobj=dobj, data_type=data_type, data=dataset))
-    return loaded_datasets
+    return dataset.apply(get_datetime, axis=1)
+
+def sampling_intervals(dataset: pd.DataFrame, sampling: Sampling) -> pd.Series:
+    """The length of the time interval covered by each row of a source dataset."""
+    if sampling.fixed_interval is not None:
+        return pd.Series(pd.Timedelta(sampling.fixed_interval), index=dataset.index)
+    if sampling.interval_in_days_column is not None:
+        return pd.to_timedelta(dataset[sampling.interval_in_days_column], unit='D')
+    return (
+        pd.to_datetime(dataset[sampling.end_column], utc=True)
+        - pd.to_datetime(dataset[sampling.start_column], utc=True))
 
 def combine_datasets(
-        loaded_datasets: list[LoadedDataset], station_id: str, sampling_height: float, gas: str
-        ) -> tuple[pd.DataFrame, list[DataObject]]:
+        loaded_datasets: list[LoadedDataset], station_id: str, sampling_height: float,
+        tracer: Tracer) -> tuple[pd.DataFrame, list[DataObject]]:
     """
     Combine the datasets of a given station and sampling height into a single one.
     Performs no I/O; the datasets are read beforehand by `load_datasets`.
@@ -595,15 +657,13 @@ def combine_datasets(
         Station ID code.
     :param `sampling_height`:
         Sampling height in meters.
-    :param `gas`:
-        The gas species being processed.
+    :param `tracer`:
+        The tracer being processed.
     :return:
         A pandas DataFrame combining all datasets and the list of data objects that were used.
     """
     data_per_type: dict[str, pd.DataFrame] = {}
     hashsums_of_used_dobjs: dict[str, list[str]] = {}
-    start_per_data_type: dict[str, datetime | None] = {}
-    stop_per_data_type: dict[str, datetime | None] = {}
     for loaded_dataset in loaded_datasets:
         dobj = loaded_dataset.dobj
         data_type = loaded_dataset.data_type
@@ -612,11 +672,13 @@ def combine_datasets(
         # If more than one is found, keep the one with the most recent data unless the additional
         # datasets were added manually among the deprecated datasets that need to be included.
         if data_type in data_per_type.keys():
+            deprecated_dobjs_at_sampling_height = (
+                deprecated_dobjs_to_use.get(tracer.key, {})
+                .get(station_id, {})
+                .get(sampling_height, []))
             additional_dobj_is_needed = (
-                station_id in deprecated_dobjs_to_use[gas].keys()
-                and sampling_height in deprecated_dobjs_to_use[gas][station_id].keys()
-                and f'https://meta.icos-cp.eu/objects/{dobj.hash[:24]}'
-                in deprecated_dobjs_to_use[gas][station_id][sampling_height])
+                f'https://meta.icos-cp.eu/objects/{dobj.hash[:24]}'
+                in deprecated_dobjs_at_sampling_height)
             if additional_dobj_is_needed:
                 if dataset['Datetime'].iloc[-1] < data_per_type[data_type]['Datetime'].iloc[0]:
                     data_per_type[data_type] = pd.concat([dataset, data_per_type[data_type]])
@@ -642,20 +704,6 @@ def combine_datasets(
         else:
             data_per_type[data_type] = dataset
             hashsums_of_used_dobjs.setdefault(data_type, []).append(dobj.hash)
-        # Extract first and last timestamp of each dataset using metadata.
-        if isinstance(dobj.specificInfo, SpatioTemporalMeta):
-            start_per_data_type[data_type] = \
-                datetime.fromisoformat(dobj.specificInfo.temporal.interval.start)
-            stop_per_data_type[data_type] = \
-                datetime.fromisoformat(dobj.specificInfo.temporal.interval.stop)
-        elif dobj.specificInfo.acquisition.interval is not None:
-            start_per_data_type[data_type] = \
-                datetime.fromisoformat(dobj.specificInfo.acquisition.interval.start)
-            stop_per_data_type[data_type] = \
-                datetime.fromisoformat(dobj.specificInfo.acquisition.interval.stop)
-        else:
-            start_per_data_type[data_type] = None
-            stop_per_data_type[data_type] = None
 
     hashsums_of_all_used_dobjs: list[str] = [
         hashsum for hashsums in hashsums_of_used_dobjs.values() for hashsum in hashsums]
@@ -663,40 +711,158 @@ def combine_datasets(
         loaded_dataset.dobj for loaded_dataset in loaded_datasets
         if loaded_dataset.dobj.hash in hashsums_of_all_used_dobjs]
 
-    # Combine the datasets of different data types.
-    # The data types are ordered in the sequence: 'historic' -> 'L2' -> 'fasttrack' -> 'nrt'
-    # The logic is that 'L2' data should have priority over 'historic' data
-    # and 'fasttrack' data should have priority over 'nrt' data.
-    # By definition, 'L2' and 'fasttrack' datasets are never supposed to overlap. If they do,
-    # 'L2' data should have priority over 'fasttrack' data.
-    if ('L2' in data_per_type.keys() and 'fasttrack' in data_per_type.keys()
-        and stop_per_data_type['L2'] is not None and start_per_data_type['fasttrack'] is not None
-        and (stop_per_data_type['L2'] > start_per_data_type['fasttrack'])):
-        print(
-            f'Overlap between L2 and FastTrack data for station {station_id} at sampling height '
-            f'{sampling_height} m.')
-        fasttrack_to_keep = data_per_type['fasttrack']['Datetime'] > stop_per_data_type['L2']
-        data_per_type['fasttrack'] = data_per_type['fasttrack'][fasttrack_to_keep]
-    full_dataset: pd.DataFrame
-    if 'L2' in data_per_type.keys():
-        if 'historic' in data_per_type.keys():
-            historic_to_keep = data_per_type['historic']['Datetime'] < start_per_data_type['L2']
-            full_dataset = pd.concat([data_per_type['historic'][historic_to_keep], data_per_type['L2']])
-        else:
-            full_dataset = data_per_type['L2']
-    elif 'historic' in data_per_type.keys():
-        full_dataset = data_per_type['historic']
-    else:
-        full_dataset = pd.DataFrame()
-    if 'fasttrack' in data_per_type.keys():
-        full_dataset = pd.concat([full_dataset, data_per_type['fasttrack']])
-        if 'nrt' in data_per_type.keys():
-            nrt_to_keep = data_per_type['nrt']['Datetime'] > stop_per_data_type['fasttrack']
-            full_dataset = pd.concat([full_dataset, data_per_type['nrt'][nrt_to_keep]])
-    elif 'nrt' in data_per_type.keys():
-        full_dataset = pd.concat([full_dataset, data_per_type['nrt']])
-
+    full_dataset = merge_by_priority(data_per_type)
     return full_dataset.set_index('Datetime'), used_dobjs
+
+def merge_by_priority(data_per_type: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """
+    Combine the datasets of the different data types into a single chronological one.
+
+    Two orderings are at play. The **priority on overlap**, which decides which data type wins
+    where two of them cover the same period, is: 'L2' over 'historic', 'L2' over 'fasttrack',
+    and 'fasttrack' over 'nrt'. Every 'L2' row is therefore always kept, and 'historic' only
+    contributes rows from before the level-2 data begins. The **concatenation sequence**, which
+    is merely chronological, is 'historic' -> 'L2' -> 'fasttrack' -> 'nrt': each of the last two
+    contributes only the rows that are more recent than everything already included.
+
+    The boundaries come from the data itself rather than from the temporal interval reported in
+    the metadata of the data objects. The two do not always agree, and where they disagree using
+    the metadata either leaves a gap (when a dataset's interval starts before its first row, the
+    preceding data type having already been cut) or produces duplicated timestamps (when the
+    interval starts after the first row). Note that this means data that a level-2 reprocessing
+    deliberately removed at the very beginning or the very end of its period can be filled in
+    again from another data type.
+
+    Every dataset is assumed to be sorted by time, which the source files are.
+    :param `data_per_type`:
+        One dataset per data type, as collected by `combine_datasets`.
+    :return:
+        A pandas DataFrame combining the datasets, or an empty one if there is no data at all.
+    """
+    datasets_to_concatenate: list[pd.DataFrame] = []
+    # Latest timestamp among the rows included so far.
+    latest_datetime: datetime | None = None
+
+    def add(data_type: str, dataset: pd.DataFrame) -> None:
+        nonlocal latest_datetime
+        if dataset.empty:
+            return
+        datasets_to_concatenate.append(dataset)
+        latest_datetime = dataset['Datetime'].iloc[-1]
+        print(
+            f'  {data_type} contributed {len(dataset)} row(s) for'
+            f' {dataset["Datetime"].iloc[0]} - {dataset["Datetime"].iloc[-1]}.')
+
+    def report_overlap(data_type: str, dataset: pd.DataFrame, rows_to_keep: pd.Series) -> None:
+        """
+        Report the rows a data type loses to the data already included. This is expected: the
+        historic ObsPack Europe objects repeat the level-2 period, and the NRT object starts where
+        level 2 ends, so it repeats the period FastTrack covers.
+        """
+        left_out = dataset.loc[~rows_to_keep, 'Datetime']
+        if not left_out.empty:
+            print(
+                f'  {data_type} has {len(left_out)} row(s) for {left_out.iloc[0]} - {left_out.iloc[-1]}'
+                f' that are left out, being covered by data of a higher priority.')
+
+    historic = data_per_type.get('historic')
+    level_2 = data_per_type.get('L2')
+    if level_2 is not None and not level_2.empty:
+        if historic is not None:
+            rows_to_keep = historic['Datetime'] < level_2['Datetime'].iloc[0]
+            report_overlap('historic', historic, rows_to_keep)
+            add('historic', historic[rows_to_keep])
+        add('L2', level_2)
+    elif historic is not None:
+        add('historic', historic)
+
+    for data_type in ['fasttrack', 'nrt']:
+        dataset = data_per_type.get(data_type)
+        if dataset is None or dataset.empty:
+            continue
+        if latest_datetime is not None:
+            rows_to_keep = dataset['Datetime'] > latest_datetime
+            report_overlap(data_type, dataset, rows_to_keep)
+            dataset = dataset[rows_to_keep]
+        add(data_type, dataset)
+
+    if not datasets_to_concatenate:
+        return pd.DataFrame()
+    return pd.concat(datasets_to_concatenate)
+
+# Negative numbers made of nines, possibly followed by zeros: -9, -9.99, -999.9, -999.99, and
+# -999990 as found in a few historic files. Deliberately broad: anything matching it that is not
+# the expected sentinel is reported.
+SENTINEL_SHAPE = re.compile(r'-9+(\.9+)?|-9{3,}0+')
+
+
+def looks_like_a_sentinel(values: pd.Series) -> pd.Series:
+    """Whether each value has the shape of a sentinel; see `SENTINEL_SHAPE`."""
+    shaped = pd.Series(False, index=values.index)
+    negative = values < 0
+    if negative.any():
+        shaped[negative] = [bool(SENTINEL_SHAPE.fullmatch(f'{v:.10g}')) for v in values[negative]]
+    return shaped
+
+
+def mask_sentinels(
+        dataset: pd.DataFrame, tracer: Tracer, good_flags: list[str], source: str) -> pd.DataFrame:
+    """
+    Turn the sentinels of a source dataset into genuine missing data.
+
+    Works on the source column names, column by column, so that a sentinel in one column leaves
+    the others alone: a missing standard deviation does not make the measurement missing.
+
+    - A value equal to the column's expected sentinel (`tracer.sentinels`) is missing.
+    - Any other value shaped like a sentinel is reported. It is treated as missing too, unless
+      the column also holds genuine negative values, in which case it may be a real measurement
+      and is left as it is.
+    - Where the measured value is missing but the flag is a good one, the flag is replaced by
+      `SENTINEL_VALUE_FLAG`, so that the row is dropped by flag filtering like any other bad one.
+      This has to happen before that filtering.
+
+    Missing float values become NaN, which `data_writer` writes as `FLOAT_FILL_VALUE`. Integer
+    columns cannot hold NaN, so theirs become `INT_FILL_VALUE`. Rows are never removed.
+    :param `dataset`:
+        A dataset as read from a data object, before its columns are renamed.
+    :param `tracer`:
+        The tracer being processed.
+    :param `good_flags`:
+        The flags considered good for the data type of the dataset.
+    :param `source`:
+        Names the data object in the messages.
+    :return:
+        The dataset with its sentinels masked.
+    """
+    dataset = dataset.copy()
+    for column, sentinel in tracer.sentinels.items():
+        if column not in dataset.columns:
+            continue
+        values = dataset[column]
+        expected = values == sentinel.value
+        unexpected = looks_like_a_sentinel(values) & ~expected
+        if unexpected.any():
+            counts = ', '.join(
+                f'{value:g} on {count} row(s)' for value, count in values[unexpected].value_counts().items())
+            action = 'left as is' if sentinel.negatives_are_valid else 'masked'
+            print(
+                f'Warning: {source}: column {column} holds {counts}, which look like a sentinel but'
+                f' differ from the expected {sentinel.value:g}; {action}.')
+        missing = expected if sentinel.negatives_are_valid else expected | unexpected
+        if not missing.any():
+            continue
+        if column == tracer.value_column and 'Flag' in dataset.columns:
+            wrongly_good = missing & dataset['Flag'].isin(good_flags)
+            if wrongly_good.any():
+                print(
+                    f'Warning: {source}: {wrongly_good.sum()} row(s) hold a sentinel value under a'
+                    f' good flag; flagged {SENTINEL_VALUE_FLAG} instead.')
+                dataset.loc[wrongly_good, 'Flag'] = SENTINEL_VALUE_FLAG
+        if pd.api.types.is_integer_dtype(values):
+            dataset.loc[missing, column] = INT_FILL_VALUE
+        else:
+            dataset.loc[missing, column] = np.nan
+    return dataset
 
 def get_dataset(dobj: DataObject, zip_dir: Path, use_cached_datafiles: bool) -> pd.DataFrame:
     path_to_file = Path(zip_dir, dobj.fileName)
@@ -736,11 +902,16 @@ def _read_data_from_csv_without_headers(
     :return:
         A pandas DataFrame with the data from the CSV file.
     """
+    header: list[str] = []
     line = b"#"
     while line not in {b"#\n", b"#\r\n", b""}:
         line = buffer.readline()
+        header.append(line.decode('utf-8', errors='replace').rstrip('\r\n'))
     columns = buffer.readline().decode('utf-8').strip('#\n').split(';')
-    return pd.read_table(buffer, delimiter=';', names=columns, dtype=dtype)
+    dataset = pd.read_table(buffer, delimiter=';', names=columns, dtype=dtype)
+    # Kept for the columns some files only give in their header; see `columns_from_header`.
+    dataset.attrs['header'] = header
+    return dataset
 
 def _prompt_for_timezone(station_id: str) -> float:
     """

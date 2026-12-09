@@ -1,10 +1,11 @@
 # Standard library imports.
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 # Related third party imports.
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import seaborn as sns
 from matplotlib.lines import Line2D
@@ -33,8 +34,13 @@ def plot_timeseries_station(
     dataset_no_tz = dataset.copy()
     dataset_no_tz.index = dataset_no_tz.index.tz_localize(None)
     time_before_filtering = datetime.now(tz=UTC)
+    # The curve fit interpolates the data at the sampling interval; where that interval varies,
+    # the fit works it out from the data (an interval of 0).
+    fixed_interval = config.tracer.sampling.fixed_interval
+    sample_interval_in_days = fixed_interval / timedelta(days=1) if fixed_interval is not None else 0
     try:
-        dataset_filtered = ghg_filter_ts(dataset_no_tz['JulDate'], dataset_no_tz['Meas'])
+        dataset_filtered = ghg_filter_ts(
+            dataset_no_tz['JulDate'], dataset_no_tz['Meas'], sampleInterval=sample_interval_in_days)
     except (ValueError, TypeError):
         print(
             f'The trend and smoothed curve could not be calculated for station {station_id} at sampling'
@@ -46,13 +52,14 @@ def plot_timeseries_station(
         if latest_measurement_dt is not None else year_fraction(datetime.now(tz=UTC))
     fig = plt.figure(figsize=(15, 8))
     ax = fig.add_axes(rect=(0.125, 0.115, 0.775, 0.775))
+    tracer = config.tracer
     ax.set_title(
-        f'{config.plot_gas_label} at {station_and_height}; measurements, trend and seasonal signal',
+        f'{tracer.plot_label} at {station_and_height}; measurements, trend and seasonal signal',
         fontsize=18)
     ax.set_xlabel('Year', fontsize=14)
-    ax.set_ylabel(f'{config.plot_gas_label} {config.plot_unit_label}', fontsize=14)
+    ax.set_ylabel(f'{tracer.plot_label} {tracer.plot_unit_label}', fontsize=14)
     ax.set_xlim(2010, last_time + 0.25)
-    ax.set_ylim(*config.plot_limy)
+    ax.set_ylim(*tracer.plot_limy)
     ax.set_xticks(range(2010, int(last_time + 0.25) + 1))
     ax.grid(zorder=0, linestyle='-.', color='grey')
     ax.set_facecolor('whitesmoke')
@@ -99,22 +106,22 @@ def plot_timeseries_station(
 
 
 def get_global_average(c: Config) -> pd.DataFrame:
-    if c.gas == 'co2' and c.use_mauna_loa_for_global_co2:
+    if c.tracer.key == 'co2' and c.use_mauna_loa_for_global_co2:
         # Get the most recent Mauna Loa CO2 data.
         url = 'https://gml.noaa.gov/webdata/ccgg/trends/co2/co2_weekly_mlo.txt'
         skip_rows = 37
         names = ['JulDate', 'Meas']
         cols = [3, 4]
         global_avg_path = Path(c.output, 'co2_weekly_mlo.txt')
-    elif c.gas in ['co2', 'ch4', 'n2o']:
+    elif c.tracer.key in ['co2', 'ch4', 'n2o']:
         # Get the most recent monthly marine BL global averages.
-        url = f'https://gml.noaa.gov/webdata/ccgg/trends/{c.gas}/{c.gas}_mm_gl.txt'
-        skip_rows = 58 if c.gas == 'co2' else 65
+        url = f'https://gml.noaa.gov/webdata/ccgg/trends/{c.tracer.key}/{c.tracer.key}_mm_gl.txt'
+        skip_rows = 58 if c.tracer.key == 'co2' else 65
         names = ['JulDate', 'Meas', 'Trend']
         cols = [2, 3, 5]
-        global_avg_path = Path(c.output, f'{c.gas}_mm_gl.txt')
+        global_avg_path = Path(c.output, f'{c.tracer.key}_mm_gl.txt')
     else:
-        print(f'No global average data is available for gas {c.gas}.')
+        print(f'No global average data is available for tracer {c.tracer.key}.')
         return pd.DataFrame(columns=['JulDate', 'Meas', 'Trend'])
     try:
         global_avg = pd.read_csv(
@@ -155,6 +162,12 @@ def ghg_filter_ts(
     GrowthRate, Function, Poly, SmoothCurve, Trend, Cycle, Residual,
     Detrended the interpolated sampleInterval
     """
+
+    # Rows whose value is missing are kept in the product (with `use_flags: false`), but a single
+    # NaN turns the whole curve fit into NaN, so the fit only sees the values that exist.
+    time, meas = np.asarray(time, dtype=float), np.asarray(meas, dtype=float)
+    present = ~(np.isnan(time) | np.isnan(meas))
+    time, meas = time[present], meas[present]
 
     gap = 0
     debug = True
